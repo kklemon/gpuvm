@@ -288,6 +288,8 @@ struct alignas(128) HostBridge {
     uint32_t virtio_irq_ack_seq[NUM_VIRTIO_DEVS];  // ONLY GPU writes
     uint32_t blk_dirty_seq[2];                     // ONLY GPU writes (VRAM-Blk async writeback trigger)
     uint32_t blk_flush_seq[2];                     // ONLY GPU writes (VRAM-Blk VIRTIO_BLK_T_FLUSH trigger)
+    uint32_t blk_cow_bounce_seq[2];                // ONLY GPU increments when CoW pool overflows -> Host bounce
+    uint32_t blk_cow_bounce_avail[2];              // ONLY GPU stores avail_idx where Host should resume
     VirtioMmioDev virtio[NUM_VIRTIO_DEVS];
 
     // Display framebuffer dirty flag
@@ -451,12 +453,17 @@ struct alignas(128) VmState {
     uint32_t*   hive_order;       // Sorted hart IDs (by PC bucket) for SIMT compaction
     uint32_t*   hive_cluster_sz;  // Size of each hart's PC cluster
     uint32_t    hive_active_cnt;  // Number of active non-WFI harts in current slice
+    uint32_t    uop_cache_mask;   // Total uop_cache entries - 1 (default UOP_CACHE_MASK)
+    uint32_t    uop_part_mask;    // Per-hart partition mask for tear-free SMP uop_cache
+    uint32_t    uop_part_shift;   // Per-hart partition shift (0 for 1-core, else log2(per_hart))
+    uint32_t    uop_tag_shift;    // Tag shift (13 when uop_part_mask>=4095, else 12)
 
     // Arch D: SASS-JIT Metadata & Self-Modifying Code Bitmap
     uint32_t*   jit_page_bitmap;  // 1 bit per 4 KB RAM page containing compiled code
     uint32_t*   jit_sub_bitmap;   // 16 bits per 4 KB page (1 bit per 256 B subpage)
-    JitSlot*    jit_table;        // Direct-mapped (phys_pc >> 1) & JIT_HASH_MASK -> block_id
+    JitSlot*    jit_table;        // Direct-mapped (phys_pc >> 1) & jit_hash_mask -> block_id
     uint32_t*   prof_counts;      // Hot-block counter per JIT hash slot
+    uint32_t    jit_hash_mask;    // Direct-mapped jit_table & prof_counts mask (default JIT_HASH_MASK)
     uint32_t    jit_enabled;      // 1 if Arch D compiled module is active
     uint32_t    jit_hot_thresh;   // Execution threshold to submit block to async JIT
     uint32_t    jit_pub_epoch;    // Epoch for which active d_smem_ht / d_jit_table was published
@@ -499,6 +506,21 @@ struct alignas(128) VmState {
     uint64_t        blk_gpu_reads[2];     // Telemetry: read requests serviced on GPU
     uint64_t        blk_gpu_writes[2];    // Telemetry: write requests serviced on GPU
     uint64_t        blk_gpu_bytes_io[2];  // Telemetry: bytes transferred on GPU
+
+    // Per-VM 64 KiB Copy-on-Write VRAM Block Layer (Shared Golden Base + Private CoW Pool)
+    uint32_t        blk_cow_enabled[2];        // 1 if slot uses Shared Golden VRAM + CoW Pool
+    const uint8_t*  blk_golden_ptr[2];         // Shared RO golden image in VRAM (owned by gpuvmd)
+    uint64_t        blk_golden_size[2];        // Golden image size in bytes
+    uint8_t*        blk_cow_pool[2];           // Per-VM VRAM CoW pool (blk_cow_max_slots * 65536 B)
+    uint32_t*       blk_cow_map[2];            // chunk_idx -> pool_slot (0xFFFFFFFF=unmodified, 0xFFFFFFFE=host-only)
+    uint32_t*       blk_cow_slot_chunk[2];     // pool_slot -> chunk_idx
+    uint32_t*       blk_cow_slot_dirty_gen[2]; // pool_slot -> monotonic dirty generation
+    uint32_t        blk_cow_num_chunks[2];     // logical_size / 65536
+    uint32_t        blk_cow_max_slots[2];      // CoW pool capacity in 64 KiB slots
+    uint32_t        blk_cow_alloc_cnt[2];      // Allocated VRAM CoW slots (0 .. max_slots)
+    uint32_t        blk_cow_overflow[2];       // 1 if any chunk overflowed VRAM pool to host overlay.cow
+    uint32_t        blk_cow_host_busy[2];      // 1 while host is servicing a bounced request
+
     uint32_t        uop_epoch;            // Atomic uop_cache generation (bumped on FENCE.I / REMOTE_FENCE_I / DMA without flushing compiled SASS!)
     uint32_t        last_active_harts;    // Active RUNNING hart count from previous slice (enables exact 0-loss JIT profiling when <=16 harts active!)
 
@@ -509,6 +531,35 @@ struct alignas(128) VmState {
     uint64_t        boost_ptes_warmed;    // Telemetry: Sv39/Sv48 PTEs/pages pre-walked by idle SMs
     uint64_t        boost_l2_prefetches;  // Telemetry: L2 cache-line prefetches issued by idle SMs
 };
+
+// Compute tear-free per-hart uop_cache partition geometry for any (num_cpus, total_uop_entries)
+inline void compute_uop_partition(uint32_t num_cpus, uint32_t total_uop_entries,
+                                  uint32_t& out_cache_mask, uint32_t& out_part_mask,
+                                  uint32_t& out_part_shift, uint32_t& out_tag_shift) {
+    // Round total_uop_entries down to a power of 2 >= 4096
+    uint32_t total = 4096u;
+    while ((total << 1) <= total_uop_entries && (total << 1) != 0u) total <<= 1;
+    out_cache_mask = total - 1u;
+
+    if (num_cpus <= 1u) {
+        out_part_mask  = total - 1u;
+        out_part_shift = 0u;
+    } else {
+        uint32_t np2 = 1u;
+        while (np2 < num_cpus && np2 < MAX_CPUS) np2 <<= 1;
+        uint32_t per_hart = total / np2;
+        if (per_hart < 1u) per_hart = 1u;
+        // Clamp per_hart to a power of 2
+        uint32_t p2 = 1u;
+        while ((p2 << 1) <= per_hart) p2 <<= 1;
+        out_part_mask = p2 - 1u;
+        uint32_t sh = 0u;
+        for (uint32_t v = p2; v > 1u; v >>= 1) sh++;
+        out_part_shift = sh;
+    }
+    // Bit 12 of i_roff is in index iff out_part_mask >= 4095 (per_hart >= 4096).
+    out_tag_shift = (out_part_mask >= 4095u) ? 13u : 12u;
+}
 
 // ============================================================================
 // Helper: Current guest time (10 MHz) from GPU hardware %globaltimer

@@ -94,7 +94,7 @@ inline std::string build_megakernel_fallback_ptx(int sm_major = 8, int sm_minor 
        << "  .param .u32 p_rem\n"
        << ")\n{\n"
        << "  .reg .pred %p<8>, %p_pf, %p_cold, %p_prog;\n"
-       << "  .reg .u32  %w<8>, %rem, %jep, %uep, %tep, %gen_hi, %uop_mask, %uop_base, %ci, %sbase, %pbase, %priv, %w_acc, %w_mode;\n"
+       << "  .reg .u32  %w<8>, %rem, %jep, %uep, %tep, %gen_hi, %uop_mask, %uop_base, %uop_tsh, %ci, %sbase, %pbase, %priv, %w_acc, %w_mode;\n"
        << "  .reg .u32  %bchk, %ctx_dirty, %ret_act, %ret_slot, %fl_ret;\n"
        << "  .reg .u32  %uw<4>, %nw<4>, %uid, %rd, %rs1, %rs2, %ilen, %has1, %has2, %last_rd, %exp_tag;\n"
        << "  .reg .u64  %vm, %ram, %cpu, %tlb, %uops, %jtbl, %rz;\n"
@@ -140,13 +140,12 @@ inline std::string build_megakernel_fallback_ptx(int sm_major = 8, int sm_minor 
        << "  add.u32 %w0, %jep, %uep;\n"
        << "  and.b32 %gen_hi, %w0, 1023; shl.b32 %gen_hi, %gen_hi, 21; or.b32 %gen_hi, %gen_hi, 2147483648;\n"
        // Partition uop_cache cleanly per hart so 1..4096 SMP cores have 100% disjoint tear-free slices!
-       << "  ld.global.u32 %w6, [%vm + " << offsetof(VmState, num_cpus) << "];\n"
-       << "  mov.u32 %uop_mask, " << UOP_CACHE_MASK << "; mov.u32 %uop_base, 0;\n"
-       << "  setp.le.u32 %p0, %w6, 1; @%p0 bra L_uop_part_ok;\n"
-       << "  setp.le.u32 %p0, %w6, 4; @%p0 mov.u32 %uop_mask, 262143; @%p0 and.b32 %w0, %w4, 3; @%p0 shl.b32 %uop_base, %w0, 18; @%p0 bra L_uop_part_ok;\n"
-       << "  setp.le.u32 %p0, %w6, 16; @%p0 mov.u32 %uop_mask, 65535; @%p0 and.b32 %w0, %w4, 15; @%p0 shl.b32 %uop_base, %w0, 16; @%p0 bra L_uop_part_ok;\n"
-       << "  setp.le.u32 %p0, %w6, 32; @%p0 mov.u32 %uop_mask, 32767; @%p0 and.b32 %w0, %w4, 31; @%p0 shl.b32 %uop_base, %w0, 15; @%p0 bra L_uop_part_ok;\n"
-       << "  mov.u32 %uop_mask, 4095; shl.b32 %uop_base, %w4, 12;\n"
+       << "  ld.global.u32 %uop_mask, [%vm + " << offsetof(VmState, uop_part_mask) << "];\n"
+       << "  ld.global.u32 %w0,       [%vm + " << offsetof(VmState, uop_part_shift) << "];\n"
+       << "  ld.global.u32 %uop_tsh,  [%vm + " << offsetof(VmState, uop_tag_shift) << "];\n"
+       << "  setp.eq.u32 %p0, %uop_mask, 0; @%p0 mov.u32 %uop_mask, " << UOP_CACHE_MASK << ";\n"
+       << "  setp.eq.u32 %p0, %uop_tsh,  0; @%p0 mov.u32 %uop_tsh, 13;\n"
+       << "  setp.eq.u32 %p0, %w0, 0; shl.b32 %uop_base, %w4, %w0; @%p0 mov.u32 %uop_base, 0;\n"
        << "L_uop_part_ok:\n"
        // Load architectural CSRs & build TLB context
        << "  ld.global.u32 %priv, [%cpu + " << offsetof(CpuState, priv) << "];\n"
@@ -302,12 +301,12 @@ inline std::string build_megakernel_fallback_ptx(int sm_major = 8, int sm_minor 
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, itag) << "], %t2;\n"
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, ipa)  << "], %i_rpage;\n"
        << "  mov.u64 %i_vpg, %t0;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "  bra L_same_ipg;\n"
        << "L_itlb_hit:\n"
        << "  ld.global.u64 %i_rpage, [%t3 + " << offsetof(CpuTlb, ipa) << "];\n"
        << "  mov.u64 %i_vpg, %t0;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "L_same_ipg:\n"
        << "  and.b64 %t0, %pc, 1; setp.ne.u64 %p0, %t0, 0; @%p0 bra L_slow_exit;\n"
        << "  and.b64 %t0, %pc, 4095;\n"
@@ -319,7 +318,8 @@ inline std::string build_megakernel_fallback_ptx(int sm_major = 8, int sm_minor 
        // Instant (<25 cycle!) in-kernel JIT re-entry as soon as %p_prog is true!
        << "  setp.eq.u64 %p0, %jtbl, 0; @%p0 bra L_have_uop;\n"
        << "  add.u64 %t5, %i_roff, " << PHYS_RAM_BASE << ";\n"
-       << "  shr.u64 %t6, %t5, 1; and.b64 %t6, %t6, " << JIT_HASH_MASK << ";\n"
+       << "  ld.global.u32 %w0, [%vm + " << offsetof(VmState, jit_hash_mask) << "]; cvt.u64.u32 %t7, %w0;\n"
+       << "  shr.u64 %t6, %t5, 1; and.b64 %t6, %t6, %t7;\n"
        << "  shl.b64 %t7, %t6, 4; add.u64 %t7, %jtbl, %t7;\n"
        << "  ld.global.u64 %t4, [%t7 + 0];\n"
        << "  setp.ne.u64 %p0, %t4, %t5; @%p0 bra L_do_prof;\n"
@@ -1535,7 +1535,7 @@ inline std::string build_megakernel_fallback_ptx(int sm_major = 8, int sm_minor 
        << "L_wk_sti:\n"
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, itag) << "], %t2; st.global.u64 [%t3 + " << offsetof(CpuTlb, ipa) << "], %t4;\n"
        << "  and.b64 %i_vpg, %pc, 18446744073709547520; mov.u64 %i_rpage, %t4;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "  bra L_same_ipg;\n"
        // Inline S-Mode Page Fault Delivery (CAUSE 12=Fetch, 13=Load, 15=Store)!
        << "L_wk_pf:\n"
@@ -2264,6 +2264,14 @@ inline const std::vector<uint8_t>* get_precompiled_cubin(int sm_major, int sm_mi
 
 inline void start_precompile_async(int sm_major, int sm_minor, bool smp_coherent = false) {
     if (!is_megakernel_enabled()) return;
+    static std::mutex s_start_mtx;
+    static bool s_started[2] = {false, false};
+    int idx = smp_coherent ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lk(s_start_mtx);
+        if (s_started[idx]) return;
+        s_started[idx] = true;
+    }
     // Fast-path: if already cached on disk (<1ms), load immediately so first JIT compile gets Megakernel!
     std::string ptx = build_megakernel_fallback_ptx(sm_major, sm_minor);
     std::vector<uint8_t> tmp;

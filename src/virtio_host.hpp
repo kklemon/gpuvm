@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "cow_block.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -68,6 +69,12 @@ public:
     uint32_t              last_flush_seq[2]      = {0, 0};
     uint64_t              blk_vram_wb_chunks     = 0;
 
+    // Optional CoW Block Devices (Shared Golden VRAM + Per-VM 64 KiB CoW Overlay)
+    CowBlockDevice*       cow_blk[2]             = {nullptr, nullptr};
+    VmState*              d_vm_ref               = nullptr;
+    uint32_t              last_cow_bounce_seq[2] = {0, 0};
+    std::chrono::steady_clock::time_point last_cow_auto_flush[2];
+
     // Input event queues (dev 2 = keyboard, dev 3 = tablet)
     std::mutex input_mtx;
     std::deque<VirtioInputEvent> kbd_events;
@@ -99,6 +106,49 @@ public:
         ram_size = rsz;
         cudaStreamCreateWithFlags(&io_stream, cudaStreamNonBlocking);
         bounce.resize(4 * 1024 * 1024);
+        auto now = std::chrono::steady_clock::now();
+        last_cow_auto_flush[0] = now;
+        last_cow_auto_flush[1] = now;
+    }
+
+    void attach_vm_state(VmState* d_vm_ptr) {
+        d_vm_ref = d_vm_ptr;
+    }
+
+    bool attach_cow_block(int slot, CowBlockDevice* cow, bool readonly = false) {
+        if (slot < 0 || slot > 1 || !cow || !cow->golden) return false;
+        cow_blk[slot]       = cow;
+        blk_size[slot]      = cow->logical_size();
+        blk_readonly[slot]  = readonly;
+        blk_ephemeral[slot] = false;
+
+        VirtioMmioDev& d = bridge->virtio[slot];
+        std::memset(&d, 0, sizeof(d));
+        d.present       = 1;
+        d.device_id     = 2; // VIRTIO_ID_BLOCK
+        d.vendor_id     = 0x554d4551u;
+        d.irq_num       = (slot == 0) ? IRQ_VIRTIO_BLK0 : IRQ_VIRTIO_BLK1;
+        d.host_features = (1ULL << 32) /* VIRTIO_F_VERSION_1 */
+                        | (1ULL << 6)  /* VIRTIO_BLK_F_BLK_SIZE */
+                        | (1ULL << 9)  /* VIRTIO_BLK_F_FLUSH */
+                        | (readonly ? (1ULL << 5) : 0ULL);
+        d.num_queues    = 1;
+        d.q[0].num_max  = 256;
+
+        uint64_t sectors = blk_size[slot] / 512ULL;
+        std::memcpy(d.config + 0, &sectors, 8);
+        uint32_t bsz = 512;
+        std::memcpy(d.config + 20, &bsz, 4);
+        last_cow_auto_flush[slot] = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    bool flush_cow(int slot, bool do_fsync,
+                   uint32_t* out_flushed_chunks = nullptr,
+                   uint64_t* out_sync_gen = nullptr,
+                   uint32_t* out_allocated_chunks = nullptr) {
+        if (slot < 0 || slot > 1 || !cow_blk[slot]) return false;
+        return cow_blk[slot]->flush_cow(do_fsync, io_stream, out_flushed_chunks, out_sync_gen, out_allocated_chunks);
     }
 
     void flush_vram_dirty(int slot, bool do_fsync) {
@@ -499,13 +549,13 @@ public:
         }
 
         // 2. Handle GPU doorbells (monotonic single-writer counter: zero races without PCIe atomics!)
-        // CRITICAL: Never consume vring on Host when d_blk_vram[slot] is GPU-owned!
+        // CRITICAL: Never consume vring on Host when d_blk_vram[slot] or cow_blk[slot] is GPU-owned!
         for (uint32_t i = 0; i < NUM_VIRTIO_DEVS; ++i) {
             uint32_t dseq = __atomic_load_n(&bridge->virtio_doorbell_seq[i], __ATOMIC_ACQUIRE);
             if (dseq != last_doorbell_seq[i]) {
                 last_doorbell_seq[i] = dseq;
-                if (i == 0 && !d_blk_vram[0]) process_blk(0);
-                else if (i == 1 && !d_blk_vram[1]) process_blk(1);
+                if (i == 0 && !d_blk_vram[0] && !cow_blk[0]) process_blk(0);
+                else if (i == 1 && !d_blk_vram[1] && !cow_blk[1]) process_blk(1);
                 else if (i == 4) process_net_tx();
             }
         }
@@ -520,6 +570,29 @@ public:
                 last_dirty_seq[slot] = dseq;
                 last_flush_seq[slot] = fseq;
                 flush_vram_dirty(slot, need_flush);
+            }
+        }
+
+        // 2c. CoW Block Layer: periodic ~2s flush, guest VIRTIO_BLK_T_FLUSH, and overflow host bounce!
+        auto now_cow = std::chrono::steady_clock::now();
+        for (int slot = 0; slot < 2; ++slot) {
+            if (!cow_blk[slot]) continue;
+            uint32_t bseq = __atomic_load_n(&bridge->blk_cow_bounce_seq[slot], __ATOMIC_ACQUIRE);
+            if (bseq != last_cow_bounce_seq[slot]) {
+                last_cow_bounce_seq[slot] = bseq;
+                process_cow_bounce(slot);
+            }
+            uint32_t fseq = __atomic_load_n(&bridge->blk_flush_seq[slot], __ATOMIC_ACQUIRE);
+            bool guest_flush = (fseq != last_flush_seq[slot]);
+            double since_auto = std::chrono::duration<double>(now_cow - last_cow_auto_flush[slot]).count();
+            if (guest_flush || since_auto >= 2.0) {
+                last_flush_seq[slot] = fseq;
+                last_cow_auto_flush[slot] = now_cow;
+                uint32_t dseq = __atomic_load_n(&bridge->blk_dirty_seq[slot], __ATOMIC_ACQUIRE);
+                if (guest_flush || dseq != last_dirty_seq[slot]) {
+                    last_dirty_seq[slot] = dseq;
+                    cow_blk[slot]->flush_cow(guest_flush, io_stream);
+                }
             }
         }
 
@@ -589,6 +662,96 @@ private:
 
         __atomic_add_fetch(&bridge->virtio_irq_raise_seq[dev_idx], 1u, __ATOMIC_SEQ_CST);
         raise_host_irq(d.irq_num);
+    }
+
+    void process_cow_bounce(int slot) {
+        CowBlockDevice* cow = cow_blk[slot];
+        if (!cow) return;
+        // Flush any newly dirtied VRAM CoW slots first so overlay.cow is 100% up-to-date
+        cow->flush_cow(false, io_stream);
+
+        VirtioMmioDev& d = bridge->virtio[slot];
+        VirtioQueueRegs& q = d.q[0];
+        if (!q.ready || q.num == 0) {
+            if (d_vm_ref) {
+                uint32_t z = 0u;
+                cudaMemcpyAsync(&d_vm_ref->blk_cow_host_busy[slot], &z, 4, cudaMemcpyHostToDevice, io_stream);
+                cudaStreamSynchronize(io_stream);
+            }
+            return;
+        }
+
+        uint16_t cur_av = (uint16_t)(__atomic_load_n(&bridge->blk_cow_bounce_avail[slot], __ATOMIC_ACQUIRE) & 0xFFFFu);
+        last_avail[slot][0] = cur_av;
+
+        uint16_t head = 0;
+        while (pop_avail(slot, 0, head)) {
+            std::vector<VirtqDesc> chain;
+            uint16_t cur = head;
+            for (int guard = 0; guard < 256; ++guard) {
+                VirtqDesc desc{};
+                if (!read_guest(q.desc_addr + cur * sizeof(VirtqDesc), &desc, sizeof(desc))) break;
+                chain.push_back(desc);
+                if (!(desc.flags & VRING_DESC_F_NEXT)) break;
+                cur = desc.next;
+            }
+            if (chain.size() < 2) { push_used(slot, 0, head, 0); continue; }
+
+            VirtioBlkReqHdr hdr{};
+            read_guest(chain[0].addr, &hdr, sizeof(hdr));
+
+            uint8_t status_byte = 0;
+            uint32_t total_written = 0;
+            uint64_t disk_off = hdr.sector * 512ULL;
+
+            if (hdr.type == VIRTIO_BLK_T_IN) {
+                blk_reads++;
+                for (size_t i = 1; i + 1 < chain.size(); ++i) {
+                    uint32_t len = chain[i].len;
+                    if (bounce.size() < len) bounce.resize(len);
+                    if (!cow->host_read(disk_off, bounce.data(), len)) status_byte = 1;
+                    write_guest(chain[i].addr, bounce.data(), len);
+                    disk_off += len;
+                    total_written += len;
+                    blk_bytes_io += len;
+                }
+            } else if (hdr.type == VIRTIO_BLK_T_OUT) {
+                if (blk_readonly[slot]) {
+                    status_byte = 1;
+                } else {
+                    blk_writes++;
+                    for (size_t i = 1; i + 1 < chain.size(); ++i) {
+                        uint32_t len = chain[i].len;
+                        if (bounce.size() < len) bounce.resize(len);
+                        read_guest(chain[i].addr, bounce.data(), len);
+                        if (!cow->host_write(disk_off, bounce.data(), len, io_stream)) status_byte = 1;
+                        disk_off += len;
+                        blk_bytes_io += len;
+                    }
+                }
+            } else if (hdr.type == VIRTIO_BLK_T_FLUSH) {
+                cow->flush_cow(true, io_stream);
+            } else if (hdr.type == VIRTIO_BLK_T_GET_ID) {
+                char id[20] = "gpuvm-vram-blk0";
+                uint32_t len = chain[1].len < 20 ? chain[1].len : 20;
+                write_guest(chain[1].addr, id, len);
+                total_written += len;
+            } else {
+                status_byte = 2;
+            }
+
+            write_guest(chain.back().addr, &status_byte, 1);
+            push_used(slot, 0, head, total_written + 1);
+        }
+
+        // Sync updated last_avail back to GPU VmState and release blk_cow_host_busy
+        if (d_vm_ref) {
+            uint32_t new_av = (uint32_t)last_avail[slot][0];
+            uint32_t zero = 0u;
+            cudaMemcpyAsync(&d_vm_ref->blk_last_avail[slot], &new_av, 4, cudaMemcpyHostToDevice, io_stream);
+            cudaMemcpyAsync(&d_vm_ref->blk_cow_host_busy[slot], &zero, 4, cudaMemcpyHostToDevice, io_stream);
+            cudaStreamSynchronize(io_stream);
+        }
     }
 
     void process_blk(int slot) {

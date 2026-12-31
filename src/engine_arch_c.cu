@@ -141,7 +141,8 @@ __global__ void kernel_arch_c_step(VmState* vm, uint32_t max_steps) {
         // load broadcasts from L1 cache to all 32 CUDA cores in 1 cycle!
         uint32_t insn32 = 0, raw = 0, ilen = 4;
         uint64_t ukey = pa | (1ULL << 63);
-        uint32_t uidx = (uint32_t)((pa >> 1) & UOP_CACHE_MASK);
+        uint32_t umask = vm->uop_cache_mask ? vm->uop_cache_mask : UOP_CACHE_MASK;
+        uint32_t uidx = (uint32_t)((pa >> 1) & umask);
 
         bool uop_hit = false;
         if (uop_cache && (pc & 0xFFFULL) <= 0xFFCULL) {

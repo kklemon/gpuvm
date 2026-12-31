@@ -261,24 +261,14 @@ __device__ __forceinline__ bool eb_decode_single_insn(
 
 // Compute Phase-2 per-hart uop_cache partition identically to apex_megakernel.hpp & V2 PTX!
 __device__ __forceinline__ void eb_uop_partition(
-    uint32_t ncpu, uint32_t hart, uint32_t& uop_mask, uint32_t& uop_base)
+    const VmState* vm, uint32_t hart, uint32_t& uop_mask, uint32_t& uop_base, uint32_t& uop_tsh)
 {
-    if (ncpu <= 1u) {
-        uop_mask = UOP_CACHE_MASK;
-        uop_base = 0u;
-    } else if (ncpu <= 4u) {
-        uop_mask = 262143u;
-        uop_base = (hart & 3u) << 18;
-    } else if (ncpu <= 16u) {
-        uop_mask = 65535u;
-        uop_base = (hart & 15u) << 16;
-    } else if (ncpu <= 32u) {
-        uop_mask = 32767u;
-        uop_base = (hart & 31u) << 15;
-    } else {
-        uop_mask = 4095u;
-        uop_base = hart << 12;
-    }
+    uint32_t pmask  = vm->uop_part_mask;
+    uint32_t pshift = vm->uop_part_shift;
+    uint32_t tsh    = vm->uop_tag_shift;
+    uop_mask = pmask ? pmask : UOP_CACHE_MASK;
+    uop_base = pshift ? (hart << pshift) : 0u;
+    uop_tsh  = tsh ? tsh : 13u;
 }
 
 // Strictly Read-Only Sv39/Sv48 Hardware Page-Table Pre-Walker.
@@ -374,7 +364,7 @@ __device__ __forceinline__ void eb_warm_l2_page_coop(
 __device__ __noinline__ void eb_predecode_page_coop(
     VmState* vm, const uint8_t* ram, uint64_t ram_size,
     uint4* uops, uint64_t rpage,
-    uint32_t uop_mask, uint32_t uop_base,
+    uint32_t uop_mask, uint32_t uop_base, uint32_t uop_tsh,
     uint32_t jep0, uint32_t uep0, uint32_t gen_hi,
     uint32_t tid, uint32_t& filled_cnt, uint32_t& l2_cnt)
 {
@@ -383,7 +373,7 @@ __device__ __noinline__ void eb_predecode_page_coop(
     // Warm code page into L2 simultaneously (threads 0..31 touch 32 x 128B lines)
     eb_warm_l2_page_coop(ram, rpage, ram_size, tid, l2_cnt);
 
-    const uint32_t exp_tag = gen_hi | (uint32_t)((rpage >> 13) & 0x1FFFFFu);
+    const uint32_t exp_tag = gen_hi | (uint32_t)((rpage >> uop_tsh) & 0x1FFFFFu);
     const uint8_t* page_ptr = ram + rpage;
 
     // 2048 halfword offsets across 128 threads -> 16 iterations per thread (coalesced!)
@@ -672,16 +662,16 @@ void kernel_elastic_sm_boost(
 
             if (s_do_work) {
                 if (uop_coherent && uops) {
-                    uint32_t uop_mask = 0u, uop_base = 0u;
-                    eb_uop_partition(ncpu, s_target_hart, uop_mask, uop_base);
+                    uint32_t uop_mask = 0u, uop_base = 0u, uop_tsh = 13u;
+                    eb_uop_partition(vm, s_target_hart, uop_mask, uop_base, uop_tsh);
                     if (s_target_rpage != ~0ULL) {
                         eb_predecode_page_coop(vm, ram, ram_size, uops, s_target_rpage,
-                                               uop_mask, uop_base, jep0, uep0, gen_hi,
+                                               uop_mask, uop_base, uop_tsh, jep0, uep0, gen_hi,
                                                tid, local_uops, local_l2);
                     }
                     if (s_target_rpage2 != ~0ULL) {
                         eb_predecode_page_coop(vm, ram, ram_size, uops, s_target_rpage2,
-                                               uop_mask, uop_base, jep0, uep0, gen_hi,
+                                               uop_mask, uop_base, uop_tsh, jep0, uep0, gen_hi,
                                                tid, local_uops, local_l2);
                     }
                 } else {
@@ -743,10 +733,10 @@ void kernel_elastic_sm_boost(
             __syncthreads();
 
             if (s_do_work) {
-                uint32_t uop_mask = 0u, uop_base = 0u;
-                eb_uop_partition(ncpu, s_target_hart, uop_mask, uop_base);
+                uint32_t uop_mask = 0u, uop_base = 0u, uop_tsh = 13u;
+                eb_uop_partition(vm, s_target_hart, uop_mask, uop_base, uop_tsh);
                 eb_predecode_page_coop(vm, ram, ram_size, uops, s_target_rpage,
-                                       uop_mask, uop_base, jep0, uep0, gen_hi,
+                                       uop_mask, uop_base, uop_tsh, jep0, uep0, gen_hi,
                                        tid, local_uops, local_l2);
             } else {
                 eb_nanosleep((idle_streak > 4u) ? 4096u : 1536u);

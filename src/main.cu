@@ -436,8 +436,8 @@ int main(int argc, char** argv) {
     JitSlot*   d_jit_table = nullptr;
     uint32_t*  d_prof_counts = nullptr;
 
+    size_t uop_entries = UOP_CACHE_SIZE;
     if (opt.arch == 'C' || opt.arch == 'D') {
-        size_t uop_entries = UOP_CACHE_SIZE;
         if (opt.num_cpus > 32u) {
             uint32_t np2 = 64u;
             while (np2 < opt.num_cpus && np2 < MAX_CPUS) np2 <<= 1;
@@ -705,9 +705,13 @@ int main(int argc, char** argv) {
     h_vm.last_active_harts = opt.smp_bare ? opt.num_cpus : 1u;
     h_vm.uop_cache      = d_uop_cache;
     h_vm.hive_order     = d_hive_order;
+    compute_uop_partition(opt.num_cpus, (uint32_t)uop_entries,
+                          h_vm.uop_cache_mask, h_vm.uop_part_mask,
+                          h_vm.uop_part_shift, h_vm.uop_tag_shift);
     h_vm.jit_page_bitmap = d_jit_bmap;
     h_vm.jit_table      = d_jit_table;
     h_vm.prof_counts    = d_prof_counts;
+    h_vm.jit_hash_mask  = JIT_HASH_MASK;
     h_vm.jit_enabled    = (opt.arch == 'D') ? 1u : 0u;
     h_vm.jit_hot_thresh = opt.jit_thresh;
     h_vm.time_shift     = opt.time_shift;

@@ -922,7 +922,8 @@ inline std::string emit_apex_flat_ptx(
            << "  sub.u32 %bid, %w2, 1; bra L_jt_go;\n"
            << "L_disp_vram_ht:\n";
     }
-    ss << "  shr.u64 %t0, %t4, 1; and.b64 %t0, %t0, " << JIT_HASH_MASK << ";\n"
+    ss << "  ld.global.u32 %w0, [%vm + " << offsetof(VmState, jit_hash_mask) << "]; cvt.u64.u32 %t1, %w0;\n"
+       << "  shr.u64 %t0, %t4, 1; and.b64 %t0, %t0, %t1;\n"
        << "  mul.lo.u64 %t0, %t0, " << sizeof(JitSlot) << "; add.u64 %t0, %jtbl, %t0;\n"
        << "  ld.global.u64 %t1, [%t0 + " << offsetof(JitSlot, phys_pc) << "]; setp.ne.u64 %p0, %t1, %t4; @%p0 bra " << bail_lbl << ";\n"
        << "  ld.global.u32 %w0, [%t0 + " << offsetof(JitSlot, epoch) << "]; setp.ne.u32 %p0, %w0, %jep; @%p0 bra L_exit;\n"

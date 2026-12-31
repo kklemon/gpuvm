@@ -36,7 +36,8 @@ namespace gpuvm {
 
 __device__ __forceinline__ void jit_profile_pc(VmState* vm, uint64_t phys_pc) {
     if (!vm->prof_counts || !vm->jit_enabled) return;
-    uint32_t hidx = (uint32_t)((phys_pc >> 1) & JIT_HASH_MASK);
+    uint32_t jmask = vm->jit_hash_mask ? vm->jit_hash_mask : JIT_HASH_MASK;
+    uint32_t hidx = (uint32_t)((phys_pc >> 1) & jmask);
     uint32_t cnt = atomicAdd(&vm->prof_counts[hidx], 1u) + 1u;
     if (cnt == vm->jit_hot_thresh || (cnt > vm->jit_hot_thresh && (cnt & 4095u) == 0u)) {
         HostBridge* b = vm->bridge;
@@ -51,7 +52,8 @@ __device__ __forceinline__ void jit_profile_pc(VmState* vm, uint64_t phys_pc) {
 
 __device__ __forceinline__ bool jit_has_block(const VmState* vm, uint64_t phys_pc, uint32_t jep) {
     if (!vm->jit_table || !vm->jit_enabled) return false;
-    uint32_t hidx = (uint32_t)((phys_pc >> 1) & JIT_HASH_MASK);
+    uint32_t jmask = vm->jit_hash_mask ? vm->jit_hash_mask : JIT_HASH_MASK;
+    uint32_t hidx = (uint32_t)((phys_pc >> 1) & jmask);
     JitSlot s = vm->jit_table[hidx];
     return (s.phys_pc == phys_pc && s.epoch == jep && s.block_id > 0);
 }
@@ -248,7 +250,7 @@ static __device__ __forceinline__ bool decode_single_insn(
 
 static __device__ __noinline__ uint4 fast_predecode_batch(
     const uint8_t* ram, uint64_t ram_off, uint32_t gen_hi,
-    uint4* uops, uint32_t enable_fusion, int max_batch)
+    uint4* uops, uint32_t uop_mask, uint32_t enable_fusion, int max_batch)
 {
     uint4 first_u = {0, 0, 0, 0};
     uint64_t page_end = (ram_off & ~0xFFFULL) + 4092ULL;
@@ -257,7 +259,7 @@ static __device__ __noinline__ uint4 fast_predecode_batch(
 
     for (int k = 0; k < max_batch && cur <= page_end; ++k) {
         uint32_t exp_tag = gen_hi | (uint32_t)((cur >> 21) & 0xFFFFu);
-        uint32_t uidx    = (uint32_t)((cur >> 1) & UOP_CACHE_MASK);
+        uint32_t uidx    = (uint32_t)((cur >> 1) & uop_mask);
         if (k > 0 && uops && uops[uidx].x == exp_tag) break;
 
         uint16_t hw = *(const uint16_t*)(ram + cur);
@@ -716,8 +718,9 @@ L_branch_target:
             }
         }
 
+        const uint32_t umask = vm->uop_cache_mask ? vm->uop_cache_mask : UOP_CACHE_MASK;
         if (uops) {
-            uint32_t uidx = (uint32_t)((i_roff >> 1) & UOP_CACHE_MASK);
+            uint32_t uidx = (uint32_t)((i_roff >> 1) & umask);
             u = __ldg(&uops[uidx]);
         } else {
             u.x = 0;
@@ -732,9 +735,10 @@ L_seq_next:
     u = pf_uop;
 
 L_have_uop: {
+    const uint32_t umask = vm->uop_cache_mask ? vm->uop_cache_mask : UOP_CACHE_MASK;
     uint32_t exp_tag = gen_hi | (uint32_t)((i_roff >> 21) & 0xFFFFu);
     if (__builtin_expect(u.x != exp_tag, 0)) {
-        u = fast_predecode_batch(ram, i_roff, gen_hi, uops, 1u, 16);
+        u = fast_predecode_batch(ram, i_roff, gen_hi, uops, umask, 1u, 16);
     }
 
     uint32_t meta = u.y;
@@ -755,7 +759,7 @@ L_have_uop: {
     has_pf = (!is_ctrl) && (uops != nullptr) && ((n_roff & 0xFFFULL) <= 4092ULL) &&
              ((n_roff & ~0xFFFULL) == l0_i_rpage);
     if (has_pf) {
-        uint32_t nuidx = (uint32_t)((n_roff >> 1) & UOP_CACHE_MASK);
+        uint32_t nuidx = (uint32_t)((n_roff >> 1) & umask);
         pf_uop = __ldg(&uops[nuidx]);
     }
 
@@ -1005,9 +1009,9 @@ __global__ void kernel_arch_d_slow_bridge(VmState* vm) {
 // ============================================================================
 // V2: Direct-Threaded Zero-Stack (0B STACK, 0B Spills) Pure-PTX Tier-1 Fallback
 // ============================================================================
-static std::string build_v2_ptx_fallback() {
+static std::string build_v2_ptx_fallback(int sm_major, int sm_minor) {
     std::ostringstream ss;
-    ss << ".version 8.0\n.target sm_86\n.address_size 64\n\n"
+    ss << ".version 8.0\n.target sm_" << sm_major << sm_minor << "\n.address_size 64\n\n"
        << ".visible .entry kernel_fallback_v2_ptx(\n"
        << "  .param .u64 p_vm,\n"
        << "  .param .u32 p_max_steps\n"
@@ -1015,7 +1019,7 @@ static std::string build_v2_ptx_fallback() {
        << "  .shared .align 16 .b64 s_x[64];\n"
        << "  .shared .align 16 .b16 s_prof[1024];\n"
        << "  .reg .pred %p<8>, %p_pf, %p_cold;\n"
-       << "  .reg .u32  %w<8>, %hart, %ncpu, %slot, %rem, %jep, %uep, %tep, %gen_hi, %uop_mask, %uop_base, %ci, %sbase, %pbase, %priv, %w_acc, %w_mode;\n"
+       << "  .reg .u32  %w<8>, %hart, %ncpu, %slot, %rem, %jep, %uep, %tep, %gen_hi, %uop_mask, %uop_base, %uop_tsh, %ci, %sbase, %pbase, %priv, %w_acc, %w_mode;\n"
        << "  .reg .u32  %jit_en, %jit_blks, %hot_th, %bchk;\n"
        << "  .reg .u32  %uw<4>, %nw<4>, %uid, %rd, %rs1, %rs2, %ilen, %has1, %has2, %last_rd, %exp_tag;\n"
        << "  .reg .u64  %vm, %ram, %rsz, %cpu, %tlb, %uops, %jtbl, %prof, %bridge, %rz;\n"
@@ -1088,12 +1092,12 @@ static std::string build_v2_ptx_fallback() {
        << "  ld.global.u32 %uep, [%vm + " << offsetof(VmState, uop_epoch) << "];\n"
        << "  add.u32 %w0, %jep, %uep;\n"
        << "  and.b32 %gen_hi, %w0, 1023; shl.b32 %gen_hi, %gen_hi, 21; or.b32 %gen_hi, %gen_hi, 2147483648;\n"
-       << "  mov.u32 %uop_mask, " << UOP_CACHE_MASK << "; mov.u32 %uop_base, 0;\n"
-       << "  setp.le.u32 %p0, %ncpu, 1; @%p0 bra L_v2_uop_ok;\n"
-       << "  setp.le.u32 %p0, %ncpu, 4; @%p0 mov.u32 %uop_mask, 262143; @%p0 and.b32 %w0, %hart, 3; @%p0 shl.b32 %uop_base, %w0, 18; @%p0 bra L_v2_uop_ok;\n"
-       << "  setp.le.u32 %p0, %ncpu, 16; @%p0 mov.u32 %uop_mask, 65535; @%p0 and.b32 %w0, %hart, 15; @%p0 shl.b32 %uop_base, %w0, 16; @%p0 bra L_v2_uop_ok;\n"
-       << "  setp.le.u32 %p0, %ncpu, 32; @%p0 mov.u32 %uop_mask, 32767; @%p0 and.b32 %w0, %hart, 31; @%p0 shl.b32 %uop_base, %w0, 15; @%p0 bra L_v2_uop_ok;\n"
-       << "  mov.u32 %uop_mask, 4095; shl.b32 %uop_base, %hart, 12;\n"
+       << "  ld.global.u32 %uop_mask, [%vm + " << offsetof(VmState, uop_part_mask) << "];\n"
+       << "  ld.global.u32 %w0,       [%vm + " << offsetof(VmState, uop_part_shift) << "];\n"
+       << "  ld.global.u32 %uop_tsh,  [%vm + " << offsetof(VmState, uop_tag_shift) << "];\n"
+       << "  setp.eq.u32 %p0, %uop_mask, 0; @%p0 mov.u32 %uop_mask, " << UOP_CACHE_MASK << ";\n"
+       << "  setp.eq.u32 %p0, %uop_tsh,  0; @%p0 mov.u32 %uop_tsh, 13;\n"
+       << "  setp.eq.u32 %p0, %w0, 0; shl.b32 %uop_base, %hart, %w0; @%p0 mov.u32 %uop_base, 0;\n"
        << "L_v2_uop_ok:\n"
        << "  ld.global.u64 %pc,   [%cpu + " << offsetof(CpuState, pc) << "];\n"
        << "  ld.global.u32 %priv, [%cpu + " << offsetof(CpuState, priv) << "];\n"
@@ -1196,12 +1200,12 @@ static std::string build_v2_ptx_fallback() {
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, itag) << "], %t2;\n"
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, ipa)  << "], %i_rpage;\n"
        << "  mov.u64 %i_vpg, %t0;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "  bra L_same_ipg;\n"
        << "L_itlb_hit:\n"
        << "  ld.global.u64 %i_rpage, [%t3 + " << offsetof(CpuTlb, ipa) << "];\n"
        << "  mov.u64 %i_vpg, %t0;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "L_same_ipg:\n"
        << "  and.b64 %t0, %pc, 1; setp.ne.u64 %p0, %t0, 0; @%p0 bra L_slow_exit;\n"
        << "  and.b64 %t0, %pc, 4095;\n"
@@ -1213,7 +1217,8 @@ static std::string build_v2_ptx_fallback() {
        // Anti-ping-pong JIT re-entry (skipped completely when jit_blks==0!) + SMEM-filtered hot-PC profiling!
        << "  setp.eq.u32 %p0, %jit_en, 0; @%p0 bra L_have_uop;\n"
        << "  add.u64 %t5, %i_roff, " << PHYS_RAM_BASE << ";\n"
-       << "  shr.u64 %t6, %t5, 1; and.b64 %t6, %t6, " << JIT_HASH_MASK << ";\n"
+       << "  ld.global.u32 %w0, [%vm + " << offsetof(VmState, jit_hash_mask) << "]; cvt.u64.u32 %t7, %w0;\n"
+       << "  shr.u64 %t6, %t5, 1; and.b64 %t6, %t6, %t7;\n"
        << "  setp.eq.u32 %p0, %jit_blks, 0; setp.eq.or.u64 %p0, %jtbl, 0, %p0; @%p0 bra L_do_prof;\n"
        << "  shl.b64 %t7, %t6, 4; add.u64 %t7, %jtbl, %t7;\n"
        << "  ld.global.u64 %t4, [%t7 + 0];\n"
@@ -1944,7 +1949,7 @@ static std::string build_v2_ptx_fallback() {
        << "L_wk_sti:\n"
        << "  st.global.u64 [%t3 + " << offsetof(CpuTlb, itag) << "], %t2; st.global.u64 [%t3 + " << offsetof(CpuTlb, ipa) << "], %t4;\n"
        << "  and.b64 %i_vpg, %pc, 18446744073709547520; mov.u64 %i_rpage, %t4;\n"
-       << "  shr.u64 %t1, %i_rpage, 13; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
+       << "  shr.u64 %t1, %i_rpage, %uop_tsh; cvt.u32.u64 %w0, %t1; and.b32 %w0, %w0, 2097151; or.b32 %exp_tag, %gen_hi, %w0;\n"
        << "  bra L_same_ipg;\n"
        << "L_wk_fail:\n"
        << "  setp.eq.u32 %p0, %w_acc, 0; @%p0 bra L_slow_exit;\n"
@@ -2393,13 +2398,15 @@ static std::string build_v2_ptx_fallback() {
 
 // Async background compiler for V2 Zero-Stack Direct-PTX Fallback (DEFAULT ON in MIMD!)
 struct V2FallbackState {
-    std::atomic<bool> started{false};
-    std::atomic<bool> cubin_ready{false};
-    std::atomic<bool> failed{false};
-    std::vector<uint8_t> cubin;
-    CUmodule   mod = nullptr;
-    CUfunction fn  = nullptr;
-    bool       disabled = false;
+    std::mutex            mtx;
+    std::atomic<bool>     started{false};
+    std::atomic<bool>     cubin_ready{false};
+    std::atomic<bool>     failed{false};
+    std::vector<uint8_t>  cubin;
+    CUmodule              mod = nullptr;
+    CUfunction            fn  = nullptr;
+    std::atomic<CUfunction> fn_atomic{nullptr};
+    bool                  disabled = false;
 
     void maybe_start_async() {
         if (started.exchange(true, std::memory_order_acq_rel)) return;
@@ -2409,7 +2416,14 @@ struct V2FallbackState {
             return;
         }
         std::thread([this]() {
-            std::string ptx = build_v2_ptx_fallback();
+            cudaDeviceProp prop{};
+            int sm_maj = 8, sm_min = 6;
+            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major > 0) {
+                sm_maj = prop.major;
+                sm_min = prop.minor;
+            }
+            std::string gpu_name_opt = "--gpu-name=sm_" + std::to_string(sm_maj) + std::to_string(sm_min);
+            std::string ptx = build_v2_ptx_fallback(sm_maj, sm_min);
             nvPTXCompilerHandle comp = nullptr;
             if (nvPTXCompilerCreate(&comp, ptx.size(), ptx.c_str()) != NVPTXCOMPILE_SUCCESS) {
                 failed.store(true, std::memory_order_release);
@@ -2418,8 +2432,8 @@ struct V2FallbackState {
             bool verbose = (std::getenv("GPUVM_V2_LOG") != nullptr);
             const char* opt_env = std::getenv("GPUVM_V2_OPT");
             std::string opt_flag = (opt_env && opt_env[0]) ? (std::string("--opt-level=") + opt_env) : "--opt-level=1";
-            const char* opts_q[] = {"--gpu-name=sm_86", opt_flag.c_str()};
-            const char* opts_v[] = {"--gpu-name=sm_86", opt_flag.c_str(), "--verbose"};
+            const char* opts_q[] = {gpu_name_opt.c_str(), opt_flag.c_str()};
+            const char* opts_v[] = {gpu_name_opt.c_str(), opt_flag.c_str(), "--verbose"};
             nvPTXCompileResult cr = nvPTXCompilerCompile(comp, verbose ? 3 : 2, verbose ? opts_v : opts_q);
             if (cr != NVPTXCOMPILE_SUCCESS) {
                 size_t esz = 0; nvPTXCompilerGetErrorLogSize(comp, &esz);
@@ -2442,23 +2456,31 @@ struct V2FallbackState {
             }
             size_t csz = 0;
             nvPTXCompilerGetCompiledProgramSize(comp, &csz);
-            cubin.resize(csz);
-            nvPTXCompilerGetCompiledProgram(comp, cubin.data());
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                cubin.resize(csz);
+                nvPTXCompilerGetCompiledProgram(comp, cubin.data());
+            }
             nvPTXCompilerDestroy(&comp);
             cubin_ready.store(true, std::memory_order_release);
         }).detach();
     }
 
     CUfunction get_fn() {
-        if (fn) return fn;
+        CUfunction cached = fn_atomic.load(std::memory_order_acquire);
+        if (cached) return cached;
         if (failed.load(std::memory_order_acquire)) return nullptr;
         maybe_start_async();
         if (!cubin_ready.load(std::memory_order_acquire)) return nullptr;
+        std::lock_guard<std::mutex> lk(mtx);
+        if (fn) return fn;
         if (!mod && !cubin.empty()) {
             if (cuModuleLoadData(&mod, cubin.data()) == CUDA_SUCCESS && mod) {
                 if (cuModuleGetFunction(&fn, mod, "kernel_fallback_v2_ptx") != CUDA_SUCCESS) {
                     cuModuleUnload(mod); mod = nullptr; fn = nullptr;
                     failed.store(true, std::memory_order_release);
+                } else {
+                    fn_atomic.store(fn, std::memory_order_release);
                 }
             } else {
                 failed.store(true, std::memory_order_release);

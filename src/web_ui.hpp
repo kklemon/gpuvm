@@ -479,11 +479,17 @@ static constexpr const char kWebDesktopHtml[] = R"GPUVM_HTML(<!DOCTYPE html>
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'keyframe' }));
   }
 
+  function buildRelUrl(leaf, isWs) {
+    let base = window.location.pathname;
+    if (base.endsWith('/desktop/') || base.endsWith('/terminal/')) base = base.slice(0, -1);
+    const u = new URL('./' + leaf, window.location.origin + base);
+    u.search = window.location.search;
+    if (isWs) u.protocol = (u.protocol === 'https:') ? 'wss:' : 'ws:';
+    return u.toString();
+  }
+
   function connect() {
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const q = new URLSearchParams(location.search);
-    const tok = q.get('token') ? ('?token=' + encodeURIComponent(q.get('token'))) : '';
-    ws = new WebSocket(proto + location.host + '/ws' + tok);
+    ws = new WebSocket(buildRelUrl('ws', true));
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = () => {
@@ -681,7 +687,9 @@ static constexpr const char kWebDesktopHtml[] = R"GPUVM_HTML(<!DOCTYPE html>
   };
   $('btn-shot').onclick = () => {
     const a = document.createElement('a');
-    a.href = '/frame.png?t=' + Date.now();
+    const u = new URL(buildRelUrl('frame.png', false));
+    u.searchParams.set('t', String(Date.now()));
+    a.href = u.toString();
     a.download = 'gpuvm-screenshot.png';
     a.click();
   };
@@ -747,5 +755,204 @@ static constexpr const char kWebDesktopHtml[] = R"GPUVM_HTML(<!DOCTYPE html>
 </body>
 </html>
 )GPUVM_HTML";
+
+// Self-contained, zero-CDN Dark-Mode Browser Web-Terminal for headless server & desktop VMs
+static constexpr const char kWebTerminalHtml[] = R"GPUVM_TERM_HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gpuvm — Web Terminal</title>
+<style>
+  :root {
+    --bg: #080c12;
+    --panel: #101722;
+    --panel2: #182232;
+    --border: #243146;
+    --text: #dce7f7;
+    --muted: #8395b0;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  }
+  #app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  #topbar {
+    height: 44px; min-height: 44px; padding: 0 12px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px; font-size: 12px;
+  }
+  .brand { font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 7px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.err { background: var(--err); }
+  .hud { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .spacer { flex: 1; }
+  button {
+    background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); background: #223049; }
+  #term-wrap {
+    flex: 1; min-height: 0; padding: 12px 14px; overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px; line-height: 1.45; color: var(--text);
+    white-space: pre-wrap; word-break: break-word; outline: none;
+    background: #06090f; cursor: text;
+  }
+  #term-wrap:focus { box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35); }
+  #cmdbar {
+    display: flex; gap: 8px; padding: 8px 12px;
+    background: var(--panel); border-top: 1px solid var(--border);
+  }
+  #cmdin {
+    flex: 1; background: #06090f; color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; outline: none;
+  }
+  #cmdin:focus { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <div class="brand"><span id="dot" class="dot"></span>gpuvm Terminal</div>
+    <div class="hud" id="status">Connecting…</div>
+    <div class="spacer"></div>
+    <button id="btn-ctrlc" title="Send Ctrl+C">^C</button>
+    <button id="btn-ctrld" title="Send Ctrl+D">^D</button>
+    <button id="btn-enter" title="Send Enter">Enter</button>
+    <button id="btn-clear" title="Clear terminal screen">Clear</button>
+  </div>
+  <div id="term-wrap" tabindex="0"></div>
+  <div id="cmdbar">
+    <input id="cmdin" type="text" placeholder="Type command and press Enter (or click terminal above for raw interactive keys)…" autocomplete="off" spellcheck="false">
+    <button id="btn-send">Send</button>
+  </div>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const dot = $('dot'), statusEl = $('status'), term = $('term-wrap'), cmdin = $('cmdin');
+  let ws = null;
+  let textBuf = '';
+
+  function buildRelUrl(leaf, isWs) {
+    let base = window.location.pathname;
+    if (base.endsWith('/desktop/') || base.endsWith('/terminal/')) base = base.slice(0, -1);
+    const u = new URL('./' + leaf, window.location.origin + base);
+    u.search = window.location.search;
+    if (isWs) u.protocol = (u.protocol === 'https:') ? 'wss:' : 'ws:';
+    return u.toString();
+  }
+
+  function stripAnsi(s) {
+    return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+  }
+
+  function appendOutput(chunk) {
+    const clean = stripAnsi(chunk).replace(/\r\n/g, '\n');
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
+      if (ch === '\b' || ch === '\x7f') {
+        if (textBuf.length > 0 && textBuf[textBuf.length - 1] !== '\n') textBuf = textBuf.slice(0, -1);
+      } else if (ch === '\r') {
+        const nl = textBuf.lastIndexOf('\n');
+        textBuf = (nl >= 0) ? textBuf.slice(0, nl + 1) : '';
+      } else {
+        textBuf += ch;
+      }
+    }
+    if (textBuf.length > 131072) textBuf = textBuf.slice(-98304);
+    term.textContent = textBuf;
+    term.scrollTop = term.scrollHeight;
+  }
+
+  function sendUart(data) {
+    if (ws && ws.readyState === 1 && data.length > 0) {
+      ws.send(JSON.stringify({ type: 'uart_in', data }));
+    }
+  }
+
+  function connect() {
+    ws = new WebSocket(buildRelUrl('ws', true));
+    ws.onopen = () => {
+      dot.className = 'dot ok';
+      statusEl.textContent = 'Connected (/dev/ttyS0)';
+      ws.send(JSON.stringify({ type: 'mode', mode: 'terminal' }));
+    };
+    ws.onclose = () => {
+      dot.className = 'dot err';
+      statusEl.textContent = 'Disconnected — reconnecting…';
+      setTimeout(connect, 1500);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = ev => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.type === 'hello') {
+          ws.send(JSON.stringify({ type: 'mode', mode: 'terminal' }));
+        } else if (m.type === 'uart' && typeof m.data === 'string') {
+          appendOutput(m.data);
+        }
+      } catch (_) {}
+    };
+  }
+
+  term.addEventListener('keydown', e => {
+    if (e.metaKey && (e.key === 'c' || e.key === 'v' || e.key === 'r')) return;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
+      const code = e.key.toUpperCase().charCodeAt(0) - 64;
+      if (code >= 1 && code <= 26) {
+        e.preventDefault();
+        sendUart(String.fromCharCode(code));
+        return;
+      }
+    }
+    const map = {
+      Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b',
+      ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
+      Home: '\x1b[H', End: '\x1b[F', Delete: '\x1b[3~'
+    };
+    if (map[e.key]) {
+      e.preventDefault();
+      sendUart(map[e.key]);
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      sendUart(e.key);
+    }
+  });
+
+  term.addEventListener('paste', e => {
+    const txt = (e.clipboardData || window.clipboardData).getData('text');
+    if (txt) { e.preventDefault(); sendUart(txt); }
+  });
+
+  $('btn-ctrlc').onclick = () => sendUart('\x03');
+  $('btn-ctrld').onclick = () => sendUart('\x04');
+  $('btn-enter').onclick = () => sendUart('\r');
+  $('btn-clear').onclick = () => { textBuf = ''; term.textContent = ''; };
+  function sendLine() {
+    sendUart(cmdin.value + '\n');
+    cmdin.value = '';
+  }
+  $('btn-send').onclick = sendLine;
+  cmdin.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); sendLine(); } });
+
+  connect();
+})();
+</script>
+</body>
+</html>
+)GPUVM_TERM_HTML";
 
 } // namespace gpuvm

@@ -5,7 +5,7 @@ GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/
 NVCC_FLAGS := -O3 -std=c++17 -arch=$(GPU_ARCH) -Xcompiler -O3,-pthread --ptxas-options=-O3,-dlcm=cg,-dscm=cg
 LDFLAGS    := -lcuda -lnvptxcompiler_static -lavformat -lavcodec -lavutil -lpng -lz -lpthread
 
-HEADERS := src/common.cuh src/rv64_decode.cuh src/rv64_fp.cuh src/rv64_mmu.cuh \
+HEADERS := src/common.cuh src/cow_block.hpp src/rv64_decode.cuh src/rv64_fp.cuh src/rv64_mmu.cuh \
            src/rv64_csr_sbi.cuh src/rv64_exec.cuh src/dtb_gen.hpp \
            src/apex_cfg.hpp src/apex_rvv.hpp src/apex_warp_turbo.hpp src/apex_warp_dtlb.hpp \
            src/apex_subwarp_spec.hpp src/apex_elastic_boost.hpp src/apex_jit_cache.hpp \
@@ -16,10 +16,12 @@ HEADERS := src/common.cuh src/rv64_decode.cuh src/rv64_fp.cuh src/rv64_mmu.cuh \
 OBJS := build/engine_arch_a.o build/engine_arch_b.o build/engine_arch_c.o \
         build/engine_arch_d.o build/nvenc_streamer.o build/main.o
 
+DAEMON_OBJS := build/engine_arch_c.o build/engine_arch_d.o build/nvenc_streamer.o build/gpuvmd.o
+
 TEST_ELFS := build/test_rv64_isa.elf build/test_raytrace_1024.elf build/test_compute_loop.elf \
              build/test_virtio_vram.elf build/test_smc_nursery.elf build/test_rv64_rvv.elf
 
-all: build/gpuvm
+all: build/gpuvm build/gpuvmd
 
 build:
 	mkdir -p build
@@ -42,8 +44,14 @@ build/nvenc_streamer.o: src/nvenc_streamer.cu src/nvenc_streamer.hpp | build
 build/main.o: src/main.cu $(HEADERS) | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
+build/gpuvmd.o: src/gpuvmd.cu $(HEADERS) | build
+	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
+
 build/gpuvm: $(OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@ $(LDFLAGS)
+
+build/gpuvmd: $(DAEMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(DAEMON_OBJS) -o $@ $(LDFLAGS)
 
 BARE_LDFLAGS    := -static -fno-pie -no-pie -ffreestanding -nostdlib -nostartfiles -fno-math-errno -mcmodel=medany -Wl,--no-warn-rwx-segments -T tests/bare.ld
 TEST_CFLAGS     := -O2 -march=rv64gc -mabi=lp64d $(BARE_LDFLAGS)

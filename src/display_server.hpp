@@ -133,9 +133,33 @@ inline std::string json_escape(const char* data, size_t len) {
 //     * Full VirtIO Keyboard, Absolute Mouse, Wheel, and Serial UART Console
 //   - Built-in RFB 3.8 VNC Server (--vnc PORT)
 // ============================================================================
+// Process-wide NVENC Hardware Session Pool (prevents exhausting GPU NVENC slots across multi-VM tenants)
+struct NvencSessionPool {
+    std::atomic<int> active{0};
+    std::atomic<int> max_sessions{24};
+
+    bool try_acquire() {
+        int cur = active.load(std::memory_order_relaxed);
+        int lim = max_sessions.load(std::memory_order_relaxed);
+        while (cur < lim) {
+            if (active.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) return true;
+        }
+        return false;
+    }
+
+    void release() {
+        int prev = active.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev <= 0) active.store(0, std::memory_order_release);
+    }
+
+    bool has_capacity() const {
+        return active.load(std::memory_order_relaxed) < max_sessions.load(std::memory_order_relaxed);
+    }
+};
+
 class DisplayServer {
 public:
-    enum class StreamMode { WEBCODECS, MSE, PNG };
+    enum class StreamMode { WEBCODECS, MSE, PNG, TERMINAL };
 
     struct WsClient {
         int                      fd = -1;
@@ -164,6 +188,10 @@ public:
 
     // Zero-copy NVENC streamer (owned & driven exclusively by nvenc_thread)
     NvencStreamer         nvenc;
+    NvencSessionPool*     nvenc_pool = nullptr;
+    bool                  lazy_nvenc = false;
+    bool                  pool_slot_held = false;
+    double                nvenc_idle_sec = 10.0;
     std::atomic<bool>     nvenc_active{false};
     std::atomic<bool>     force_idr_req{false};
     std::atomic<uint64_t> nvenc_frames_encoded{0};
@@ -193,12 +221,49 @@ public:
         bridge      = b;
         virtio      = v;
         d_fb        = fb_dev;
-        width       = w;
-        height      = h;
+        width       = fb_dev ? w : 0u;
+        height      = fb_dev ? h : 0u;
         stream_fps  = fps;
         stream_kbps = bitrate_kbps;
-        host_fb.assign((size_t)w * h, 0xFF101418u);
-        cudaStreamCreateWithFlags(&fb_stream, cudaStreamNonBlocking);
+        if (d_fb && width > 0 && height > 0) {
+            host_fb.assign((size_t)width * height, 0xFF101418u);
+            cudaStreamCreateWithFlags(&fb_stream, cudaStreamNonBlocking);
+        } else {
+            host_fb.clear();
+            fb_stream = nullptr;
+        }
+        if (const char* env_idle = std::getenv("GPUVMD_NVENC_IDLE_SEC")) {
+            double v_idle = std::atof(env_idle);
+            if (v_idle >= 0.5 && v_idle <= 600.0) nvenc_idle_sec = v_idle;
+        }
+    }
+
+    // Headless / multi-VM mode: start ONLY the lazy NVENC stream worker (if d_fb != nullptr), no listening socket!
+    void start_stream_worker_only(NvencSessionPool* pool, bool lazy = true) {
+        nvenc_pool = pool;
+        lazy_nvenc = lazy;
+        if (d_fb && width > 0 && height > 0 && !nvenc_thread.joinable()) {
+            nvenc_thread = std::thread([this]() { nvenc_stream_loop(); });
+        }
+    }
+
+    // Handle an already-accepted WebSocket upgrade from an external HTTP router (e.g. gpuvmd)
+    void handle_external_ws(int fd, const std::string& ws_key) {
+        handle_ws_client(fd, ws_key);
+    }
+
+    size_t client_count() {
+        std::lock_guard<std::mutex> lk(clients_mtx);
+        return clients.size();
+    }
+
+    bool is_nvenc_active() const {
+        return nvenc_active.load(std::memory_order_acquire);
+    }
+
+    std::string get_uart_history() {
+        std::lock_guard<std::mutex> lk(uart_mtx);
+        return uart_history;
     }
 
     void set_uart_rx_callback(std::function<void(const uint8_t*, size_t)> cb) {
@@ -293,6 +358,7 @@ public:
     std::vector<uint8_t> encode_png_mem() {
         std::lock_guard<std::mutex> lk(fb_mtx);
         std::vector<uint8_t> out;
+        if (!d_fb || width == 0 || height == 0 || host_fb.size() < (size_t)width * height) return out;
         png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
         if (!png) return out;
         png_infop info = png_create_info_struct(png);
@@ -409,30 +475,66 @@ private:
         return true;
     }
 
-    // Zero-Copy RTX NVENC Hardware Encoding & Broadcast Loop
+    // Zero-Copy RTX NVENC Hardware Encoding & Broadcast Loop (supports eager & lazy pooled modes!)
     void nvenc_stream_loop() {
         // Bind primary CUDA device context on this thread before NVENC init!
         cudaSetDevice(0);
-        if (d_fb && nvenc.init(d_fb, width, height, stream_fps, stream_kbps)) {
-            nvenc_active.store(true);
-            {
-                std::lock_guard<std::mutex> lk(meta_mtx);
-                nvenc_encoder_name = nvenc.encoder_name();
+
+        auto start_nvenc_session = [&]() -> bool {
+            if (nvenc_active.load(std::memory_order_acquire)) return true;
+            if (!d_fb || width == 0 || height == 0) return false;
+            if (nvenc_pool) {
+                if (!nvenc_pool->try_acquire()) {
+                    return false;
+                }
+                pool_slot_held = true;
             }
-            // Warm up 1st frame so SPS/PPS & codec_str are immediately ready for /health and clients
-            EncodedFrame warm;
-            if (nvenc.capture_and_encode(true, true, warm) && !warm.codec_string.empty()) {
-                std::lock_guard<std::mutex> lk(meta_mtx);
-                nvenc_codec_str = warm.codec_string;
+            if (nvenc.init(d_fb, width, height, stream_fps, stream_kbps)) {
+                nvenc_active.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(meta_mtx);
+                    nvenc_encoder_name = nvenc.encoder_name();
+                }
+                EncodedFrame warm;
+                if (nvenc.capture_and_encode(true, true, warm) && !warm.codec_string.empty()) {
+                    std::lock_guard<std::mutex> lk(meta_mtx);
+                    nvenc_codec_str = warm.codec_string;
+                }
+                return true;
             }
-        } else {
-            nvenc_active.store(false);
-            fprintf(stderr, "[Display] H.264 encoder unavailable; falling back to PNG WebSocket streaming\n");
+            if (pool_slot_held && nvenc_pool) {
+                nvenc_pool->release();
+                pool_slot_held = false;
+            }
+            return false;
+        };
+
+        auto stop_nvenc_session = [&]() {
+            if (nvenc_active.load(std::memory_order_acquire)) {
+                nvenc.shutdown();
+                nvenc_active.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(meta_mtx);
+                    nvenc_encoder_name = "none";
+                }
+            }
+            if (pool_slot_held && nvenc_pool) {
+                nvenc_pool->release();
+                pool_slot_held = false;
+            }
+        };
+
+        if (!lazy_nvenc) {
+            if (!start_nvenc_session()) {
+                fprintf(stderr, "[Display] H.264 encoder unavailable; falling back to PNG WebSocket streaming\n");
+            }
         }
 
         const auto frame_period = std::chrono::microseconds(1000000 / std::max<uint32_t>(5u, stream_fps));
-        auto last_heartbeat = std::chrono::steady_clock::now();
-        auto last_png_sent  = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        auto last_heartbeat     = std::chrono::steady_clock::now();
+        auto last_png_sent      = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        auto last_h264_viewer   = std::chrono::steady_clock::now();
+        auto last_nvenc_retry   = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
         while (!stop_flag.load()) {
             auto loop_t0 = std::chrono::steady_clock::now();
@@ -447,12 +549,29 @@ private:
             }
             for (auto& c : snap) {
                 auto m = (StreamMode)c->mode.load();
+                if (m == StreamMode::TERMINAL) continue;
                 if (m == StreamMode::PNG) need_png = true;
                 else need_h264 = true;
                 if (c->need_keyframe.load() || !c->sent_config.load()) any_need_idr = true;
             }
 
-            if (snap.empty()) {
+            if (need_h264) {
+                last_h264_viewer = loop_t0;
+                if (lazy_nvenc && !nvenc_active.load(std::memory_order_acquire)) {
+                    if (std::chrono::duration<double>(loop_t0 - last_nvenc_retry).count() >= 1.0) {
+                        last_nvenc_retry = loop_t0;
+                        if (start_nvenc_session()) {
+                            any_need_idr = true;
+                        }
+                    }
+                }
+            } else if (lazy_nvenc && nvenc_active.load(std::memory_order_acquire)) {
+                if (std::chrono::duration<double>(loop_t0 - last_h264_viewer).count() >= nvenc_idle_sec) {
+                    stop_nvenc_session();
+                }
+            }
+
+            if (!need_h264 && !need_png) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
                 continue;
             }
@@ -460,7 +579,8 @@ private:
             if (force_idr_req.exchange(false)) any_need_idr = true;
 
             // 1. Zero-Copy NVENC H.264 encode + broadcast (WebCodecs AVCC & MSE fMP4)
-            if (need_h264 && nvenc_active.load()) {
+            bool h264_fallback_png = false;
+            if (need_h264 && nvenc_active.load(std::memory_order_acquire)) {
                 bool heartbeat = (std::chrono::duration<double>(loop_t0 - last_heartbeat).count() >= 1.0);
                 EncodedFrame ef;
                 if (nvenc.capture_and_encode(heartbeat, any_need_idr, ef)) {
@@ -544,10 +664,13 @@ private:
                         }
                     }
                 }
+            } else if (need_h264) {
+                // NVENC pool saturated or unavailable -> fall back gracefully to PNG frames!
+                h264_fallback_png = true;
             }
 
             // 2. PNG Fallback broadcast (~5 FPS max)
-            if (need_png && std::chrono::duration<double>(loop_t0 - last_png_sent).count() >= 0.2) {
+            if ((need_png || h264_fallback_png) && std::chrono::duration<double>(loop_t0 - last_png_sent).count() >= 0.2) {
                 last_png_sent = loop_t0;
                 sync_from_vram(true);
                 auto png = encode_png_mem();
@@ -557,7 +680,9 @@ private:
                     pkt.push_back(0x05);
                     pkt.insert(pkt.end(), png.begin(), png.end());
                     for (auto& c : snap) {
-                        if (c->alive.load() && (StreamMode)c->mode.load() == StreamMode::PNG) {
+                        if (!c->alive.load()) continue;
+                        auto m = (StreamMode)c->mode.load();
+                        if (m == StreamMode::PNG || (h264_fallback_png && (m == StreamMode::WEBCODECS || m == StreamMode::MSE))) {
                             ws_send_frame(c, 0x02, pkt.data(), pkt.size());
                         }
                     }
@@ -569,7 +694,7 @@ private:
                 std::this_thread::sleep_for(frame_period - elapsed);
             }
         }
-        nvenc.shutdown();
+        stop_nvenc_session();
     }
 
     static std::string extract_header(const std::string& req, const std::string& key_lower) {
@@ -701,6 +826,10 @@ private:
 
         auto cli = std::make_shared<WsClient>();
         cli->fd = fd;
+        // Default to TERMINAL mode when headless or in lazy NVENC mode until client selects video mode
+        if (!d_fb || lazy_nvenc) {
+            cli->mode.store((int)StreamMode::TERMINAL);
+        }
         {
             std::lock_guard<std::mutex> lk(clients_mtx);
             clients.push_back(cli);
@@ -709,10 +838,13 @@ private:
         // Send initial hello metadata + recent UART console backlog
         std::string codec, enc;
         { std::lock_guard<std::mutex> lk(meta_mtx); codec = nvenc_codec_str; enc = nvenc_encoder_name; }
+        bool nvenc_avail = nvenc_active.load(std::memory_order_acquire) ||
+                           (lazy_nvenc && d_fb != nullptr && (!nvenc_pool || nvenc_pool->has_capacity()));
+        bool hw_avail    = nvenc.is_hw_nvenc() || (lazy_nvenc && d_fb != nullptr);
         char hello[384];
         int hlen = std::snprintf(hello, sizeof(hello),
             "{\"type\":\"hello\",\"w\":%u,\"h\":%u,\"nvenc\":%s,\"hw_nvenc\":%s,\"encoder\":\"%s\",\"codec\":\"%s\",\"fps\":%u,\"bitrate\":%u}",
-            width, height, nvenc_active.load() ? "true" : "false", nvenc.is_hw_nvenc() ? "true" : "false",
+            width, height, nvenc_avail ? "true" : "false", hw_avail ? "true" : "false",
             enc.c_str(), codec.c_str(), stream_fps, stream_kbps);
         ws_send_frame(cli, 0x01, hello, (size_t)hlen);
         {
@@ -844,12 +976,13 @@ private:
         std::string type = json_get_string(txt, "type");
         if (type == "mode") {
             std::string m = json_get_string(txt, "mode");
-            if (m == "webcodecs") cli->mode.store((int)StreamMode::WEBCODECS);
-            else if (m == "mse")  cli->mode.store((int)StreamMode::MSE);
-            else                  cli->mode.store((int)StreamMode::PNG);
+            if (m == "terminal" || !d_fb) cli->mode.store((int)StreamMode::TERMINAL);
+            else if (m == "webcodecs")    cli->mode.store((int)StreamMode::WEBCODECS);
+            else if (m == "mse")          cli->mode.store((int)StreamMode::MSE);
+            else                          cli->mode.store((int)StreamMode::PNG);
             cli->sent_config.store(false);
             cli->need_keyframe.store(true);
-            force_idr_req.store(true);
+            if (d_fb && m != "terminal") force_idr_req.store(true);
         } else if (type == "keyframe") {
             cli->need_keyframe.store(true);
             force_idr_req.store(true);

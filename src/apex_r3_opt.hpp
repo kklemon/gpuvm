@@ -7155,7 +7155,8 @@ inline std::string emit_apex_r3_flat_ptx(
     }
     // Route VRAM JIT-table misses through L_miss_prof so indirect JALR targets
     // executed from Native SASS are always profiled at their true function entry PC!
-    ss << "  shr.u64 %t0, %t4, 1; and.b64 %t0, %t0, " << JIT_HASH_MASK << "; mul.lo.u64 %t0, %t0, " << sizeof(JitSlot) << "; add.u64 %t0, %jtbl, %t0;\n"
+    ss << "  ld.global.u32 %w0, [%vm + " << offsetof(VmState, jit_hash_mask) << "]; cvt.u64.u32 %t1, %w0;\n"
+       << "  shr.u64 %t0, %t4, 1; and.b64 %t0, %t0, %t1; mul.lo.u64 %t0, %t0, " << sizeof(JitSlot) << "; add.u64 %t0, %jtbl, %t0;\n"
        << "  ld.global.u64 %t1, [%t0 + " << offsetof(JitSlot, phys_pc) << "]; setp.ne.u64 %p0, %t1, %t4; @%p0 bra L_miss_prof;\n"
        << "  ld.global.u32 %w0, [%t0 + " << offsetof(JitSlot, epoch) << "]; setp.ne.u32 %p0, %w0, %jep; @%p0 bra L_exit;\n"
        << "  ld.global.u32 %w2, [%t0 + " << offsetof(JitSlot, block_id) << "];\n";
@@ -7407,7 +7408,8 @@ inline std::string emit_apex_r3_flat_ptx(
     ss << "L_miss_prof:\n"
        << "  cvt.u64.u32 %t0, %w_insns; or.b64 %t0, %t0, %tot_insns; setp.eq.u64 %p0, %t0, 0; @%p0 bra " << bail_lbl << ";\n"
        << "  ld.global.u64 %t0, [%vm + " << offsetof(VmState, prof_counts) << "]; setp.eq.u64 %p0, %t0, 0; @%p0 bra " << bail_lbl << ";\n"
-       << "  shr.u64 %t1, %t4, 1; and.b64 %t1, %t1, " << JIT_HASH_MASK << "; shl.b64 %t1, %t1, 2; add.u64 %t0, %t0, %t1;\n"
+       << "  ld.global.u32 %w0, [%vm + " << offsetof(VmState, jit_hash_mask) << "]; cvt.u64.u32 %t2, %w0;\n"
+       << "  shr.u64 %t1, %t4, 1; and.b64 %t1, %t1, %t2; shl.b64 %t1, %t1, 2; add.u64 %t0, %t0, %t1;\n"
        << "  atom.global.add.u32 %w0, [%t0], 1; add.u32 %w0, %w0, 1;\n"
        << "  ld.global.u32 %w1, [%vm + " << offsetof(VmState, jit_hot_thresh) << "];\n"
        << "  setp.eq.u32 %p0, %w0, %w1; setp.gt.u32 %p1, %w0, %w1; and.b32 %w2, %w0, 4095; setp.eq.and.u32 %p1, %w2, 0, %p1;\n"

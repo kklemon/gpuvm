@@ -426,9 +426,12 @@ static __device__ __noinline__ void vm_poll_host_irqs(VmState* vm) {
     // Level-triggered VirtIO-MMIO IRQ wires: if raise_seq != ack_seq
     // and its IRQ is neither pending nor currently claimed, re-assert it on the PLIC!
     for (uint32_t i = 0; i < NUM_VIRTIO_DEVS; ++i) {
-        if (i < 2u && vm->blk_vram_ptr[i] != nullptr) {
-            if (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[i]) !=
-                *((const volatile uint32_t*)&vm->blk_irq_ack_seq[i])) {
+        if (i < 2u && (vm->blk_vram_ptr[i] != nullptr || vm->blk_cow_enabled[i] != 0u)) {
+            bool gpu_pend = (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[i]) !=
+                             *((const volatile uint32_t*)&vm->blk_irq_ack_seq[i]));
+            bool host_pend = (vm->blk_cow_overflow[i] != 0u) &&
+                             (sys_load32(&b->virtio_irq_raise_seq[i]) != sys_load32(&b->virtio_irq_ack_seq[i]));
+            if (gpu_pend || host_pend) {
                 uint32_t irq = vm->blk_irq_num[i];
                 if (irq > 0 && irq < PLIC_NUM_IRQS) {
                     uint32_t bit = 1u << (irq & 31);
@@ -544,6 +547,21 @@ static __device__ __noinline__ void vram_blk_memcpy(uint8_t* dst, const uint8_t*
     for (; i < len; ++i) dst[i] = src[i];
 }
 
+static __device__ __noinline__ void vram_blk_memzero(uint8_t* dst, uint32_t len) {
+    uint32_t i = 0u;
+    uintptr_t a = (uintptr_t)dst;
+    if ((a & 15ULL) == 0ULL) {
+        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll 1
+        for (; i + 16u <= len; i += 16u) *(uint4*)(dst + i) = z4;
+    } else if ((a & 7ULL) == 0ULL) {
+        #pragma unroll 1
+        for (; i + 8u <= len; i += 8u) *(uint64_t*)(dst + i) = 0ULL;
+    }
+    #pragma unroll 1
+    for (; i < len; ++i) dst[i] = 0u;
+}
+
 static __device__ __noinline__ void vram_blk_dma_smc_invalidate(VmState* vm, uint64_t ram_off, uint32_t len) {
     if (len == 0u) return;
     if (vm->jit_page_bitmap) {
@@ -567,11 +585,12 @@ static __device__ __noinline__ void vram_blk_dma_smc_invalidate(VmState* vm, uin
         // O(1) instant invalidation of Arch D uop_cache without thrashing compiled SASS jit_epoch!
         atomicAdd(&vm->uop_epoch, 1u);
         PredecUop* uops = vm->uop_cache;
+        uint32_t umask = vm->uop_cache_mask ? vm->uop_cache_mask : UOP_CACHE_MASK;
         uint64_t u_start = (ram_off >= 6ULL) ? ((ram_off - 6ULL) & ~1ULL) : 0ULL;
         uint64_t u_end   = ram_off + (uint64_t)len;
         #pragma unroll 1
         for (uint64_t uo = u_start; uo < u_end; uo += 2ULL) {
-            uint32_t uidx = (uint32_t)((uo >> 1) & UOP_CACHE_MASK);
+            uint32_t uidx = (uint32_t)((uo >> 1) & umask);
             uint64_t tag64 = uops[uidx].phys_pc_tag;
             if (tag64 == ((PHYS_RAM_BASE + uo) | (1ULL << 63))) {
                 uops[uidx].phys_pc_tag = 0ULL;
@@ -580,16 +599,109 @@ static __device__ __noinline__ void vram_blk_dma_smc_invalidate(VmState* vm, uin
     }
 }
 
+static __device__ __noinline__ void cow_blk_read(
+    VmState* vm, uint32_t slot, uint8_t* dst, uint64_t disk_off, uint32_t len)
+{
+    const uint8_t*  golden      = vm->blk_golden_ptr[slot];
+    const uint64_t  golden_sz   = vm->blk_golden_size[slot];
+    const uint8_t*  cow_pool    = vm->blk_cow_pool[slot];
+    const uint32_t* cow_map     = vm->blk_cow_map[slot];
+    const uint32_t  num_chunks  = vm->blk_cow_num_chunks[slot];
+    const uint64_t  logical_sz  = vm->blk_vram_size[slot];
+
+    uint32_t done = 0u;
+    #pragma unroll 1
+    while (done < len) {
+        uint64_t off = disk_off + done;
+        if (off >= logical_sz) {
+            vram_blk_memzero(dst + done, len - done);
+            break;
+        }
+        uint32_t cidx = (uint32_t)(off >> 16);
+        uint32_t coff = (uint32_t)(off & 0xFFFFu);
+        uint32_t step = len - done;
+        if (step > 65536u - coff) step = 65536u - coff;
+
+        uint32_t pslot = (cidx < num_chunks) ? cow_map[cidx] : 0xFFFFFFFFu;
+        if (pslot != 0xFFFFFFFFu && pslot < vm->blk_cow_max_slots[slot]) {
+            vram_blk_memcpy(dst + done, cow_pool + ((uint64_t)pslot << 16) + coff, step);
+        } else if (golden && off < golden_sz) {
+            uint64_t avail = golden_sz - off;
+            uint32_t copy_n = (avail < (uint64_t)step) ? (uint32_t)avail : step;
+            vram_blk_memcpy(dst + done, golden + off, copy_n);
+            if (copy_n < step) vram_blk_memzero(dst + done + copy_n, step - copy_n);
+        } else {
+            vram_blk_memzero(dst + done, step);
+        }
+        done += step;
+    }
+}
+
+static __device__ __noinline__ void cow_blk_write(
+    VmState* vm, uint32_t slot, const uint8_t* src, uint64_t disk_off, uint32_t len)
+{
+    const uint8_t* golden      = vm->blk_golden_ptr[slot];
+    const uint64_t golden_sz   = vm->blk_golden_size[slot];
+    uint8_t*       cow_pool    = vm->blk_cow_pool[slot];
+    uint32_t*      cow_map     = vm->blk_cow_map[slot];
+    uint32_t*      slot_chunk  = vm->blk_cow_slot_chunk[slot];
+    uint32_t*      dirty_gen   = vm->blk_cow_slot_dirty_gen[slot];
+
+    uint32_t done = 0u;
+    #pragma unroll 1
+    while (done < len) {
+        uint64_t off  = disk_off + done;
+        uint32_t cidx = (uint32_t)(off >> 16);
+        uint32_t coff = (uint32_t)(off & 0xFFFFu);
+        uint32_t step = len - done;
+        if (step > 65536u - coff) step = 65536u - coff;
+
+        uint32_t pslot = cow_map[cidx];
+        if (pslot == 0xFFFFFFFFu) {
+            pslot = vm->blk_cow_alloc_cnt[slot];
+            vm->blk_cow_alloc_cnt[slot] = pslot + 1u;
+            uint8_t* chunk_dst = cow_pool + ((uint64_t)pslot << 16);
+            uint64_t base_off  = (uint64_t)cidx << 16;
+            if (golden && base_off < golden_sz) {
+                uint64_t avail = golden_sz - base_off;
+                uint32_t copy_n = (avail < 65536ULL) ? (uint32_t)avail : 65536u;
+                vram_blk_memcpy(chunk_dst, golden + base_off, copy_n);
+                if (copy_n < 65536u) vram_blk_memzero(chunk_dst + copy_n, 65536u - copy_n);
+            } else {
+                vram_blk_memzero(chunk_dst, 65536u);
+            }
+            slot_chunk[pslot] = cidx;
+            __threadfence();
+            cow_map[cidx] = pslot;
+        }
+        vram_blk_memcpy(cow_pool + ((uint64_t)pslot << 16) + coff, src + done, step);
+        __threadfence();
+        atomicAdd(&dirty_gen[pslot], 1u);
+        done += step;
+    }
+}
+
 static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t slot) {
     if (slot >= 2u) return;
-    uint8_t* vram_disk = vm->blk_vram_ptr[slot];
-    if (!vram_disk) return;
+    const bool cow_mode = (vm->blk_cow_enabled[slot] != 0u);
+    uint8_t* vram_disk  = vm->blk_vram_ptr[slot];
+    if (!vram_disk && !cow_mode) return;
 
     // Warp-safe SMP spinlock (zero intra-warp reconvergence deadlock even in SIMT!)
     bool done = false;
     while (!done) {
         if (atomicCAS(&vm->blk_gpu_lock[slot], 0u, 1u) == 0u) {
             __threadfence();
+
+            if (cow_mode && *((const volatile uint32_t*)&vm->blk_cow_host_busy[slot]) != 0u) {
+                // Host is currently draining overflowed requests; notify host to re-poll avail_idx
+                __threadfence_system();
+                sys_atomic_add32(&vm->bridge->blk_cow_bounce_seq[slot], 1u);
+                __threadfence_system();
+                atomicExch(&vm->blk_gpu_lock[slot], 0u);
+                done = true;
+                continue;
+            }
 
             const uint32_t q_ready = vm->blk_q0[slot].ready;
             const uint32_t q_num   = vm->blk_q0[slot].num;
@@ -620,6 +732,7 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                 uint32_t completed = 0u;
                 bool     wrote_disk   = false;
                 bool     flushed_disk = false;
+                bool     bounced_host = false;
 
                 uint32_t max_reqs = q_num;
                 #pragma unroll 1
@@ -627,6 +740,7 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                     max_reqs--;
                     uint16_t ring_slot = (uint16_t)(last_av % q_num);
                     uint16_t head = *(const volatile uint16_t*)(avail_base + 4 + (uint32_t)ring_slot * 2u);
+                    uint16_t req_av = last_av;
                     last_av++;
 
                     if (head >= q_num) continue;
@@ -662,11 +776,58 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                         for (uint32_t i = 0u; i < 8u; ++i) hdr_sector |= ((uint64_t)hp[8u + i]) << (i * 8u);
                     }
 
+                    const uint64_t disk_sz = vm->blk_vram_size[slot];
+                    const uint32_t ro      = vm->blk_readonly_gpu[slot];
+
+                    // CoW overflow pre-check: if read touches a host-only chunk (0xFFFFFFFE) or
+                    // write would exceed cow_max_slots, bounce cleanly to host VirtioHostEngine!
+                    if (cow_mode && (hdr_type == VIRTIO_BLK_T_IN || (hdr_type == VIRTIO_BLK_T_OUT && !ro))) {
+                        uint64_t total_data_len = 0ULL;
+                        uint16_t pcur = d0_next;
+                        #pragma unroll 1
+                        for (uint32_t guard = 0u; guard < 256u; ++guard) {
+                            if (pcur >= q_num) break;
+                            const uint8_t* dp = desc_base + (uint32_t)pcur * 16u;
+                            uint32_t dlen   = *(const uint32_t*)(dp + 8);
+                            uint16_t dflags = *(const uint16_t*)(dp + 12);
+                            uint16_t dnext  = *(const uint16_t*)(dp + 14);
+                            if (!(dflags & VRING_DESC_F_NEXT)) break;
+                            total_data_len += dlen;
+                            pcur = dnext;
+                        }
+                        uint64_t req_off = hdr_sector * 512ULL;
+                        if (total_data_len > 0ULL && req_off < disk_sz) {
+                            uint64_t req_end = req_off + total_data_len;
+                            if (req_end > disk_sz) req_end = disk_sz;
+                            uint32_t c0 = (uint32_t)(req_off >> 16);
+                            uint32_t c1 = (uint32_t)((req_end - 1ULL) >> 16);
+                            uint32_t nchunks = vm->blk_cow_num_chunks[slot];
+                            const uint32_t* cmap = vm->blk_cow_map[slot];
+                            uint32_t need_new = 0u;
+                            bool need_bounce = false;
+                            #pragma unroll 1
+                            for (uint32_t c = c0; c <= c1 && c < nchunks; ++c) {
+                                uint32_t ps = cmap[c];
+                                if (ps == 0xFFFFFFFEu) { need_bounce = true; break; }
+                                if (hdr_type == VIRTIO_BLK_T_OUT && ps == 0xFFFFFFFFu) need_new++;
+                            }
+                            if (!need_bounce && hdr_type == VIRTIO_BLK_T_OUT &&
+                                (vm->blk_cow_alloc_cnt[slot] + need_new > vm->blk_cow_max_slots[slot])) {
+                                need_bounce = true;
+                            }
+                            if (need_bounce) {
+                                last_av = req_av;
+                                vm->blk_cow_overflow[slot]  = 1u;
+                                *((volatile uint32_t*)&vm->blk_cow_host_busy[slot]) = 1u;
+                                bounced_host = true;
+                                break;
+                            }
+                        }
+                    }
+
                     uint8_t  status_byte   = 0u; // VIRTIO_BLK_S_OK
                     uint32_t total_written = 0u;
                     uint64_t disk_off      = hdr_sector * 512ULL;
-                    const uint64_t disk_sz = vm->blk_vram_size[slot];
-                    const uint32_t ro      = vm->blk_readonly_gpu[slot];
 
                     if (hdr_type == VIRTIO_BLK_T_IN) vm->blk_gpu_reads[slot]++;
                     else if (hdr_type == VIRTIO_BLK_T_OUT && !ro) vm->blk_gpu_writes[slot]++;
@@ -698,17 +859,20 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                             uint8_t* gptr    = ram + ram_off;
 
                             if (hdr_type == VIRTIO_BLK_T_IN) {
-                                uint32_t copy_len = 0u;
-                                if (disk_off < disk_sz) {
-                                    uint64_t avail_disk = disk_sz - disk_off;
-                                    copy_len = (avail_disk < (uint64_t)desc_len) ? (uint32_t)avail_disk : desc_len;
-                                }
-                                if (copy_len > 0u) {
-                                    vram_blk_memcpy(gptr, vram_disk + disk_off, copy_len);
-                                }
-                                if (copy_len < desc_len) {
-                                    #pragma unroll 1
-                                    for (uint32_t i = copy_len; i < desc_len; ++i) gptr[i] = 0u;
+                                if (cow_mode) {
+                                    cow_blk_read(vm, slot, gptr, disk_off, desc_len);
+                                } else {
+                                    uint32_t copy_len = 0u;
+                                    if (disk_off < disk_sz) {
+                                        uint64_t avail_disk = disk_sz - disk_off;
+                                        copy_len = (avail_disk < (uint64_t)desc_len) ? (uint32_t)avail_disk : desc_len;
+                                    }
+                                    if (copy_len > 0u) {
+                                        vram_blk_memcpy(gptr, vram_disk + disk_off, copy_len);
+                                    }
+                                    if (copy_len < desc_len) {
+                                        vram_blk_memzero(gptr + copy_len, desc_len - copy_len);
+                                    }
                                 }
                                 vram_blk_dma_smc_invalidate(vm, ram_off, desc_len);
                                 disk_off      += desc_len;
@@ -718,15 +882,19 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                                 if (ro || disk_off >= disk_sz || (uint64_t)desc_len > disk_sz - disk_off) {
                                     status_byte = 1u;
                                 } else {
-                                    vram_blk_memcpy(vram_disk + disk_off, gptr, desc_len);
-                                    uint32_t* dgen = vm->blk_dirty_gen[slot];
-                                    if (dgen) {
-                                        uint64_t c0 = disk_off >> 16;
-                                        uint64_t c1 = (disk_off + (uint64_t)desc_len - 1ULL) >> 16;
-                                        uint32_t max_c = vm->blk_dirty_chunks[slot];
-                                        #pragma unroll 1
-                                        for (uint64_t c = c0; c <= c1 && c < max_c; ++c) {
-                                            dgen[c] = dgen[c] + 1u;
+                                    if (cow_mode) {
+                                        cow_blk_write(vm, slot, gptr, disk_off, desc_len);
+                                    } else {
+                                        vram_blk_memcpy(vram_disk + disk_off, gptr, desc_len);
+                                        uint32_t* dgen = vm->blk_dirty_gen[slot];
+                                        if (dgen) {
+                                            uint64_t c0 = disk_off >> 16;
+                                            uint64_t c1 = (disk_off + (uint64_t)desc_len - 1ULL) >> 16;
+                                            uint32_t max_c = vm->blk_dirty_chunks[slot];
+                                            #pragma unroll 1
+                                            for (uint64_t c = c0; c <= c1 && c < max_c; ++c) {
+                                                dgen[c] = dgen[c] + 1u;
+                                            }
                                         }
                                     }
                                     wrote_disk = true;
@@ -777,7 +945,7 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
 
                 vm->blk_last_avail[slot] = (uint32_t)last_av;
 
-                if (wrote_disk || flushed_disk) {
+                if (wrote_disk || flushed_disk || bounced_host) {
                     __threadfence_system();
                     if (wrote_disk) {
                         uint32_t dseq = vm->blk_dirty_seq_gpu[slot] + 1u;
@@ -788,6 +956,11 @@ static __device__ __noinline__ void virtio_blk_gpu_service(VmState* vm, uint32_t
                         uint32_t fseq = vm->blk_flush_seq_gpu[slot] + 1u;
                         vm->blk_flush_seq_gpu[slot] = fseq;
                         sys_store32(&vm->bridge->blk_flush_seq[slot], fseq);
+                    }
+                    if (bounced_host) {
+                        sys_store32(&vm->bridge->blk_cow_bounce_avail[slot], (uint32_t)last_av);
+                        __threadfence_system();
+                        sys_atomic_add32(&vm->bridge->blk_cow_bounce_seq[slot], 1u);
                     }
                     __threadfence_system();
                 }
@@ -876,10 +1049,15 @@ static __device__ __noinline__ uint64_t mmio_read(VmState* vm, CpuState* cpu, ui
         uint32_t dev_idx = (uint32_t)((pa - PHYS_VIRTIO_BASE) / PHYS_VIRTIO_STRIDE);
         uint32_t off = (uint32_t)((pa - PHYS_VIRTIO_BASE) & 0xFFFULL);
         // Zero-PCIe fast path for VRAM-backed VirtIO-Blk hot status/queue reads!
-        if (dev_idx < 2u && vm->blk_vram_ptr[dev_idx] != nullptr) {
+        if (dev_idx < 2u && (vm->blk_vram_ptr[dev_idx] != nullptr || vm->blk_cow_enabled[dev_idx] != 0u)) {
             if (off == 0x60) {
-                return (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[dev_idx]) !=
-                        *((const volatile uint32_t*)&vm->blk_irq_ack_seq[dev_idx])) ? 1u : 0u;
+                bool pend = (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[dev_idx]) !=
+                             *((const volatile uint32_t*)&vm->blk_irq_ack_seq[dev_idx]));
+                if (!pend && vm->blk_cow_overflow[dev_idx] != 0u) {
+                    pend = (sys_load32(&vm->bridge->virtio_irq_raise_seq[dev_idx]) !=
+                            sys_load32(&vm->bridge->virtio_irq_ack_seq[dev_idx]));
+                }
+                return pend ? 1u : 0u;
             }
             if (off == 0x44) return (vm->blk_qsel[dev_idx] == 0u) ? vm->blk_q0[dev_idx].ready : 0u;
             if (off == 0x34) return (vm->blk_qsel[dev_idx] == 0u) ? vm->blk_q0[dev_idx].num_max : 0u;
@@ -1076,7 +1254,7 @@ static __device__ __noinline__ void mmio_write(VmState* vm, CpuState* cpu, uint6
         uint32_t dev_idx = (uint32_t)((pa - PHYS_VIRTIO_BASE) / PHYS_VIRTIO_STRIDE);
         uint32_t off = (uint32_t)((pa - PHYS_VIRTIO_BASE) & 0xFFFULL);
         // Zero-PCIe fast path for VRAM-backed VirtIO-Blk QueueNotify & InterruptACK!
-        if (dev_idx < 2u && vm->blk_vram_ptr[dev_idx] != nullptr) {
+        if (dev_idx < 2u && (vm->blk_vram_ptr[dev_idx] != nullptr || vm->blk_cow_enabled[dev_idx] != 0u)) {
             if (off == 0x50) {
                 virtio_blk_gpu_service(vm, dev_idx);
                 return;
@@ -1085,9 +1263,19 @@ static __device__ __noinline__ void mmio_write(VmState* vm, CpuState* cpu, uint6
                 if (val & 1u) {
                     uint32_t rseq = *((const volatile uint32_t*)&vm->blk_irq_raise_seq[dev_idx]);
                     *((volatile uint32_t*)&vm->blk_irq_ack_seq[dev_idx]) = rseq;
+                    if (vm->blk_cow_overflow[dev_idx] != 0u) {
+                        uint32_t hrseq = sys_load32(&vm->bridge->virtio_irq_raise_seq[dev_idx]);
+                        sys_store32(&vm->bridge->virtio_irq_ack_seq[dev_idx], hrseq);
+                        __threadfence_system();
+                    }
                     __threadfence();
                     plic_clear_irq(vm, vm->blk_irq_num[dev_idx]);
-                    if (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[dev_idx]) != rseq) {
+                    bool still = (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[dev_idx]) != rseq);
+                    if (!still && vm->blk_cow_overflow[dev_idx] != 0u) {
+                        still = (sys_load32(&vm->bridge->virtio_irq_raise_seq[dev_idx]) !=
+                                 sys_load32(&vm->bridge->virtio_irq_ack_seq[dev_idx]));
+                    }
+                    if (still) {
                         plic_raise_irq(vm, vm->blk_irq_num[dev_idx]);
                     }
                 }
@@ -1153,7 +1341,7 @@ static __device__ __noinline__ void mmio_write(VmState* vm, CpuState* cpu, uint6
             }
             case 0x70: // Status
                 if (val == 0) {
-                    if (dev_idx < 2u && vm->blk_vram_ptr[dev_idx] != nullptr) {
+                    if (dev_idx < 2u && (vm->blk_vram_ptr[dev_idx] != nullptr || vm->blk_cow_enabled[dev_idx] != 0u)) {
                         bool rdone = false;
                         while (!rdone) {
                             if (atomicCAS(&vm->blk_gpu_lock[dev_idx], 0u, 1u) == 0u) {
@@ -1161,6 +1349,7 @@ static __device__ __noinline__ void mmio_write(VmState* vm, CpuState* cpu, uint6
                                 vm->blk_q0[dev_idx].ready = 0u;
                                 vm->blk_last_avail[dev_idx] = 0u;
                                 vm->blk_irq_ack_seq[dev_idx] = vm->blk_irq_raise_seq[dev_idx];
+                                vm->blk_cow_host_busy[dev_idx] = 0u;
                                 __threadfence();
                                 atomicExch(&vm->blk_gpu_lock[dev_idx], 0u);
                                 rdone = true;
@@ -1253,9 +1442,13 @@ static __device__ __noinline__ void mmio_write(VmState* vm, CpuState* cpu, uint6
                         if (rx_pend || tx_pend) still_pending = true;
                     } else if (irq >= 1 && irq <= NUM_VIRTIO_DEVS) {
                         uint32_t slot = irq - 1u;
-                        if (slot < 2u && vm->blk_vram_ptr[slot] != nullptr) {
+                        if (slot < 2u && (vm->blk_vram_ptr[slot] != nullptr || vm->blk_cow_enabled[slot] != 0u)) {
                             if (*((const volatile uint32_t*)&vm->blk_irq_raise_seq[slot]) !=
                                 *((const volatile uint32_t*)&vm->blk_irq_ack_seq[slot])) {
+                                still_pending = true;
+                            } else if (vm->blk_cow_overflow[slot] != 0u &&
+                                       sys_load32(&vm->bridge->virtio_irq_raise_seq[slot]) !=
+                                       sys_load32(&vm->bridge->virtio_irq_ack_seq[slot])) {
                                 still_pending = true;
                             }
                         } else if (sys_load32(&vm->bridge->virtio_irq_raise_seq[slot]) !=

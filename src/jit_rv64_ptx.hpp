@@ -82,6 +82,8 @@ public:
     uint64_t*   d_jit_tlb       = nullptr; // Persistent VRAM L2 host_delta TLB
     uint64_t*   d_jit_tlb_epoch = nullptr; // Per-hart 128-bit {satp, ep_mask} validity stamps
     uint32_t    jit_tlb_entries = 0;
+    uint32_t    jit_hash_size   = JIT_HASH_SIZE;
+    uint32_t    jit_hash_mask   = JIT_HASH_MASK;
     HostBridge* h_bridge        = nullptr;
 
     // Active loaded module (owned by main execution thread)
@@ -210,7 +212,8 @@ public:
 
     bool init(VmState* vm_dev, uint8_t* ram_dev, uint64_t rsz,
               JitSlot* jit_tbl, uint32_t* jit_bmap, uint32_t* host_bmap,
-              int maj, int min, uint32_t ncpus = 1, HostBridge* bridge_host = nullptr) {
+              int maj, int min, uint32_t ncpus = 1, HostBridge* bridge_host = nullptr,
+              uint32_t jit_hash_entries = JIT_HASH_SIZE) {
         d_vm        = vm_dev;
         d_ram       = ram_dev;
         ram_size    = rsz;
@@ -221,6 +224,8 @@ public:
         sm_major    = maj;
         sm_minor    = min;
         h_bridge    = bridge_host;
+        jit_hash_size = (jit_hash_entries >= 4096u) ? jit_hash_entries : JIT_HASH_SIZE;
+        jit_hash_mask = jit_hash_size - 1u;
 
         if (cuCtxGetCurrent(&cu_ctx) != CUDA_SUCCESS || !cu_ctx) {
             fprintf(stderr, "[ApexJIT] Warning: no current CUDA driver context\n");
@@ -374,12 +379,12 @@ public:
                         active_smem_ht.clear();
                         active_pages.clear();
                         active_subpages.clear();
-                        cudaMemset(d_jit_table, 0, sizeof(JitSlot) * JIT_HASH_SIZE);
+                        cudaMemset(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size);
                         cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
                         cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
                         if (h_jit_bmap) std::memset(h_jit_bmap, 0, bmap_words * sizeof(uint32_t));
                         cudaMemset(d_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * JIT_HASH_SIZE);
+                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
                         if (d_jit_tlb_epoch) cudaMemset(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL);
                         uint32_t zero_u32 = 0u;
                         cudaMemcpy(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice);
@@ -411,7 +416,7 @@ public:
                         }
                         cudaMemcpy(d_jit_bmap, cur_bmap.data(), bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice);
                         // Reset prof_counts so evicted shard's patched functions immediately re-profile at jit_hot_thresh!
-                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * JIT_HASH_SIZE);
+                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
                         if (d_jit_tlb_epoch) cudaMemsetAsync(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL, exec_stream);
                         cudaMemcpyAsync(&d_vm->jit_active_blocks, &active_blocks, 4, cudaMemcpyHostToDevice, exec_stream);
                         cudaMemcpy(&d_vm->jit_pub_epoch, &cur_jit_epoch, 4, cudaMemcpyHostToDevice);
@@ -435,12 +440,12 @@ public:
                     active_smem_ht.clear();
                     active_pages.clear();
                     active_subpages.clear();
-                    cudaMemset(d_jit_table, 0, sizeof(JitSlot) * JIT_HASH_SIZE);
+                    cudaMemset(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size);
                     cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
                     cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
                     if (h_jit_bmap) std::memset(h_jit_bmap, 0, bmap_words * sizeof(uint32_t));
                     cudaMemset(d_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                    if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * JIT_HASH_SIZE);
+                    if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
                     if (d_jit_tlb_epoch) cudaMemset(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL);
                     uint32_t zero_u32 = 0u;
                     cudaMemcpy(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice);
@@ -566,7 +571,7 @@ public:
                     pending_reset_prof  = false;
                     has_pending         = false;
                     if (had_in_flight_smc && d_prof_counts) {
-                        cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * JIT_HASH_SIZE, exec_stream);
+                        cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size, exec_stream);
                     }
                     if (h_bridge) {
                         __atomic_store_n(&h_bridge->jit_swap_ready, 0u, __ATOMIC_RELEASE);
@@ -678,7 +683,7 @@ public:
                             cudaMemcpy(d_jit_bmap, h_jit_bmap, bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice);
                         }
                         if (do_reset_prof && d_prof_counts) {
-                            cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * JIT_HASH_SIZE);
+                            cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
                         }
                         // Invalidate persistent L2 TLB epoch stamps & bump tlb_epoch so newly-added JIT code pages get fresh SMC write checks!
                         if (d_jit_tlb_epoch) {
@@ -807,16 +812,16 @@ private:
     }
 
     void publish_jit_table(const std::vector<std::pair<uint64_t, uint32_t>>& slots, uint32_t cur_jit_epoch) {
-        std::vector<JitSlot> h_tbl(JIT_HASH_SIZE);
-        std::memset(h_tbl.data(), 0, sizeof(JitSlot) * JIT_HASH_SIZE);
+        std::vector<JitSlot> h_tbl(jit_hash_size);
+        std::memset(h_tbl.data(), 0, sizeof(JitSlot) * jit_hash_size);
         // Slots are ordered descending by seq_id (newest phase first) -> first writer wins!
         for (const auto& kv : slots) {
-            uint32_t hidx = (uint32_t)((kv.first >> 1) & JIT_HASH_MASK);
+            uint32_t hidx = (uint32_t)((kv.first >> 1) & jit_hash_mask);
             if (h_tbl[hidx].block_id == 0u) {
                 h_tbl[hidx] = JitSlot{kv.first, kv.second, cur_jit_epoch};
             }
         }
-        cudaMemcpy(d_jit_table, h_tbl.data(), sizeof(JitSlot) * JIT_HASH_SIZE, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_jit_table, h_tbl.data(), sizeof(JitSlot) * jit_hash_size, cudaMemcpyHostToDevice);
     }
 
     void publish_sub_bmap(const std::vector<uint64_t>& subpages) {
