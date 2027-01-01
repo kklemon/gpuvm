@@ -1239,9 +1239,15 @@ struct VmInstance {
         std::memcpy(hdr.virtio_last_avail, virtio.last_avail, sizeof(hdr.virtio_last_avail));
         if (has_cow_blk) {
             hdr.virtio_regs[0].q[0] = vm_now.blk_q0[0];
-            hdr.virtio_regs[0].interrupt_status =
-                (vm_now.blk_irq_raise_seq[0] != vm_now.blk_irq_ack_seq[0]) ? 1u : 0u;
-            hdr.virtio_last_avail[0][0] = (uint16_t)(vm_now.blk_last_avail[0] & 0xFFFFu);
+            if (virtio.cow_host_owned[0]) {
+                hdr.virtio_regs[0].interrupt_status =
+                    (h_bridge->virtio_irq_raise_seq[0] != h_bridge->virtio_irq_ack_seq[0]) ? 1u : 0u;
+                hdr.virtio_last_avail[0][0] = virtio.last_avail[0][0];
+            } else {
+                hdr.virtio_regs[0].interrupt_status =
+                    (vm_now.blk_irq_raise_seq[0] != vm_now.blk_irq_ack_seq[0]) ? 1u : 0u;
+                hdr.virtio_last_avail[0][0] = (uint16_t)(vm_now.blk_last_avail[0] & 0xFFFFu);
+            }
         }
         hdr.uart_ier = h_bridge->uart_ier;
         hdr.uart_lcr = h_bridge->uart_lcr;

@@ -73,6 +73,7 @@ public:
     CowBlockDevice*       cow_blk[2]             = {nullptr, nullptr};
     VmState*              d_vm_ref               = nullptr;
     uint32_t              last_cow_bounce_seq[2] = {0, 0};
+    bool                  cow_host_owned[2]      = {false, false};
     std::chrono::steady_clock::time_point last_cow_auto_flush[2];
 
     // Input event queues (dev 2 = keyboard, dev 3 = tablet)
@@ -117,7 +118,8 @@ public:
 
     bool attach_cow_block(int slot, CowBlockDevice* cow, bool readonly = false) {
         if (slot < 0 || slot > 1 || !cow || !cow->golden) return false;
-        cow_blk[slot]       = cow;
+        cow_blk[slot]        = cow;
+        cow_host_owned[slot] = false;
         blk_size[slot]      = cow->logical_size();
         blk_readonly[slot]  = readonly;
         blk_ephemeral[slot] = false;
@@ -545,6 +547,7 @@ public:
             if (rseq != last_reset_seq[i]) {
                 last_reset_seq[i] = rseq;
                 for (uint32_t q = 0; q < VIRTIO_MAX_QUEUES; ++q) last_avail[i][q] = 0;
+                if (i < 2u) cow_host_owned[i] = false;
             }
         }
 
@@ -582,16 +585,24 @@ public:
                 last_cow_bounce_seq[slot] = bseq;
                 process_cow_bounce(slot);
             }
-            uint32_t fseq = __atomic_load_n(&bridge->blk_flush_seq[slot], __ATOMIC_ACQUIRE);
-            bool guest_flush = (fseq != last_flush_seq[slot]);
-            double since_auto = std::chrono::duration<double>(now_cow - last_cow_auto_flush[slot]).count();
-            if (guest_flush || since_auto >= 2.0) {
-                last_flush_seq[slot] = fseq;
-                last_cow_auto_flush[slot] = now_cow;
-                uint32_t dseq = __atomic_load_n(&bridge->blk_dirty_seq[slot], __ATOMIC_ACQUIRE);
-                if (guest_flush || dseq != last_dirty_seq[slot]) {
-                    last_dirty_seq[slot] = dseq;
-                    cow_blk[slot]->flush_cow(guest_flush, io_stream);
+            if (!cow_host_owned[slot]) {
+                uint32_t fseq = __atomic_load_n(&bridge->blk_flush_seq[slot], __ATOMIC_ACQUIRE);
+                bool guest_flush = (fseq != last_flush_seq[slot]);
+                double since_auto = std::chrono::duration<double>(now_cow - last_cow_auto_flush[slot]).count();
+                if (guest_flush || since_auto >= 2.0) {
+                    last_flush_seq[slot] = fseq;
+                    last_cow_auto_flush[slot] = now_cow;
+                    uint32_t dseq = __atomic_load_n(&bridge->blk_dirty_seq[slot], __ATOMIC_ACQUIRE);
+                    if (guest_flush || dseq != last_dirty_seq[slot]) {
+                        last_dirty_seq[slot] = dseq;
+                        cow_blk[slot]->flush_cow(guest_flush, io_stream);
+                    }
+                }
+            } else {
+                double since_auto = std::chrono::duration<double>(now_cow - last_cow_auto_flush[slot]).count();
+                if (since_auto >= 2.0) {
+                    last_cow_auto_flush[slot] = now_cow;
+                    cow_blk[slot]->flush_host_meta(false);
                 }
             }
         }
@@ -667,22 +678,21 @@ private:
     void process_cow_bounce(int slot) {
         CowBlockDevice* cow = cow_blk[slot];
         if (!cow) return;
-        // Flush any newly dirtied VRAM CoW slots first so overlay.cow is 100% up-to-date
-        cow->flush_cow(false, io_stream);
 
         VirtioMmioDev& d = bridge->virtio[slot];
         VirtioQueueRegs& q = d.q[0];
-        if (!q.ready || q.num == 0) {
-            if (d_vm_ref) {
-                uint32_t z = 0u;
-                cudaMemcpyAsync(&d_vm_ref->blk_cow_host_busy[slot], &z, 4, cudaMemcpyHostToDevice, io_stream);
-                cudaStreamSynchronize(io_stream);
-            }
-            return;
-        }
+        if (!q.ready || q.num == 0) return;
 
-        uint16_t cur_av = (uint16_t)(__atomic_load_n(&bridge->blk_cow_bounce_avail[slot], __ATOMIC_ACQUIRE) & 0xFFFFu);
-        last_avail[slot][0] = cur_av;
+        // ONE-WAY PERMANENT HANDOFF: Once the VRAM CoW pool overflows, the GPU sets
+        // blk_cow_host_busy=1, latches blk_cow_bounce_avail ONCE, and never touches the
+        // vring or d_cow_pool again (until device reset). Host flushes all GPU CoW slots
+        // once (quiescent!) and becomes the sole, lock-free owner of this vring!
+        if (!cow_host_owned[slot]) {
+            cow->flush_cow(false, io_stream);
+            uint16_t cur_av = (uint16_t)(__atomic_load_n(&bridge->blk_cow_bounce_avail[slot], __ATOMIC_ACQUIRE) & 0xFFFFu);
+            last_avail[slot][0] = cur_av;
+            cow_host_owned[slot] = true;
+        }
 
         uint16_t head = 0;
         while (pop_avail(slot, 0, head)) {
@@ -730,7 +740,7 @@ private:
                     }
                 }
             } else if (hdr.type == VIRTIO_BLK_T_FLUSH) {
-                cow->flush_cow(true, io_stream);
+                cow->flush_host_meta(true);
             } else if (hdr.type == VIRTIO_BLK_T_GET_ID) {
                 char id[20] = "gpuvm-vram-blk0";
                 uint32_t len = chain[1].len < 20 ? chain[1].len : 20;
@@ -742,15 +752,6 @@ private:
 
             write_guest(chain.back().addr, &status_byte, 1);
             push_used(slot, 0, head, total_written + 1);
-        }
-
-        // Sync updated last_avail back to GPU VmState and release blk_cow_host_busy
-        if (d_vm_ref) {
-            uint32_t new_av = (uint32_t)last_avail[slot][0];
-            uint32_t zero = 0u;
-            cudaMemcpyAsync(&d_vm_ref->blk_last_avail[slot], &new_av, 4, cudaMemcpyHostToDevice, io_stream);
-            cudaMemcpyAsync(&d_vm_ref->blk_cow_host_busy[slot], &zero, 4, cudaMemcpyHostToDevice, io_stream);
-            cudaStreamSynchronize(io_stream);
         }
     }
 

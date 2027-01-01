@@ -320,6 +320,7 @@ public:
     std::vector<uint32_t> h_slot_chunk;        // scratch for flush
     std::vector<uint32_t> h_chunk_to_vram_slot;// chunk_idx -> pool_slot (or COW_UNMAPPED)
     std::vector<uint8_t>  h_chunk_buf;         // 64 KiB scratch buffer
+    bool                  host_meta_dirty = false; // Pending host_write metadata flush
 
     CowBlockDevice() = default;
     ~CowBlockDevice() { shutdown(); }
@@ -531,6 +532,7 @@ public:
         }
 
         uint32_t flushed = 0u;
+        bool wrote_meta = false;
         if (!dirty_slots.empty()) {
             uint64_t next_gen = hdr.sync_gen + 1ULL;
             for (uint32_t s : dirty_slots) {
@@ -554,7 +556,15 @@ public:
                 flushed++;
             }
             hdr.sync_gen = next_gen;
+            wrote_meta = true;
+            host_meta_dirty = false;
+        } else if (host_meta_dirty) {
+            hdr.sync_gen += 1ULL;
+            wrote_meta = true;
+            host_meta_dirty = false;
+        }
 
+        if (wrote_meta) {
             // Crash-safe ordering: chunk data -> slot_map -> chunk_gen -> header
             if (!cow_pwrite_all(cow_fd, slot_map.data(), (size_t)hdr.num_chunks * 4u, 64ULL) ||
                 !cow_pwrite_all(cow_fd, chunk_gen.data(), (size_t)hdr.num_chunks * 8u,
@@ -568,6 +578,24 @@ public:
         if (out_flushed_chunks)   *out_flushed_chunks   = flushed;
         if (out_sync_gen)         *out_sync_gen         = hdr.sync_gen;
         if (out_allocated_chunks) *out_allocated_chunks = hdr.allocated_slots;
+        return true;
+    }
+
+    // Flush batched host-overflow metadata (slot_map + chunk_gen + header) once per bounce batch
+    bool flush_host_meta(bool do_fsync) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (cow_fd < 0) return false;
+        if (host_meta_dirty) {
+            hdr.sync_gen += 1ULL;
+            if (!cow_pwrite_all(cow_fd, slot_map.data(), (size_t)hdr.num_chunks * 4u, 64ULL) ||
+                !cow_pwrite_all(cow_fd, chunk_gen.data(), (size_t)hdr.num_chunks * 8u,
+                                64ULL + (uint64_t)hdr.num_chunks * 4ULL) ||
+                !cow_pwrite_all(cow_fd, &hdr, sizeof(hdr), 0)) {
+                return false;
+            }
+            host_meta_dirty = false;
+        }
+        if (do_fsync) ::fsync(cow_fd);
         return true;
     }
 
@@ -646,8 +674,8 @@ public:
                 cudaMemcpyAsync(d_cow_pool + (size_t)ps * COW_CHUNK_SIZE + coff,
                                 src + done, step, cudaMemcpyHostToDevice, stream);
             } else if (d_cow_map) {
-                uint32_t host_only = COW_HOST_ONLY;
-                cudaMemcpyAsync(d_cow_map + cidx, &host_only, sizeof(uint32_t),
+                static constexpr uint32_t kHostOnly = COW_HOST_ONLY;
+                cudaMemcpyAsync(d_cow_map + cidx, &kHostOnly, sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, stream);
             }
             done += step;
@@ -655,19 +683,14 @@ public:
         cudaStreamSynchronize(stream);
 
         if (dirty_meta) {
-            hdr.sync_gen = next_gen;
-            if (!cow_pwrite_all(cow_fd, slot_map.data(), (size_t)hdr.num_chunks * 4u, 64ULL) ||
-                !cow_pwrite_all(cow_fd, chunk_gen.data(), (size_t)hdr.num_chunks * 8u,
-                                64ULL + (uint64_t)hdr.num_chunks * 4ULL) ||
-                !cow_pwrite_all(cow_fd, &hdr, sizeof(hdr), 0)) {
-                return false;
-            }
+            host_meta_dirty = true;
         }
         return true;
     }
 
     void shutdown() {
         std::lock_guard<std::mutex> lk(mtx);
+        host_meta_dirty = false;
         if (d_cow_pool)           { cudaFree(d_cow_pool);           d_cow_pool           = nullptr; }
         if (d_cow_map)            { cudaFree(d_cow_map);            d_cow_map            = nullptr; }
         if (d_cow_slot_chunk)     { cudaFree(d_cow_slot_chunk);     d_cow_slot_chunk     = nullptr; }
