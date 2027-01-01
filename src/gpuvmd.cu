@@ -516,32 +516,52 @@ struct VmInstance {
     }
 
     // Double-buffered pinned streaming H2D copy for <200 ms snapshot restore!
-    bool stream_file_to_vram(int fd, uint64_t file_off, uint8_t* dst_dev, uint64_t total_bytes) {
+    bool stream_file_to_vram(int fd, uint64_t file_off, uint8_t* dst_dev, uint64_t total_bytes,
+                             std::string* err_out = nullptr) {
         static constexpr size_t CHUNK = 16ULL * 1024 * 1024;
         uint8_t* pinned = nullptr;
-        bool is_pinned = (cudaHostAlloc(&pinned, CHUNK * 2u, cudaHostAllocWriteCombined) == cudaSuccess);
+        cudaError_t pin_err = cudaHostAlloc(&pinned, CHUNK * 2u, cudaHostAllocWriteCombined);
+        bool is_pinned = (pin_err == cudaSuccess);
         std::vector<uint8_t> fallback;
         if (!is_pinned) {
+            cudaGetLastError(); // clear non-fatal pinned alloc failure before falling back
             fallback.resize(CHUNK * 2u);
             pinned = fallback.data();
         }
         cudaEvent_t ev[2] = {nullptr, nullptr};
         bool ev_pend[2] = {false, false};
-        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+        cudaError_t ev_err0 = cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+        cudaError_t ev_err1 = cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+        if (ev_err0 != cudaSuccess || ev_err1 != cudaSuccess) {
+            if (err_out) *err_out = std::string("cudaEventCreateWithFlags failed: ") +
+                cudaGetErrorString(ev_err0 != cudaSuccess ? ev_err0 : ev_err1);
+            if (ev[0]) cudaEventDestroy(ev[0]);
+            if (ev[1]) cudaEventDestroy(ev[1]);
+            if (is_pinned) cudaFreeHost(pinned);
+            return false;
+        }
 
         uint64_t off = 0;
         int b = 0;
         bool ok = true;
         while (off < total_bytes) {
             if (ev_pend[b]) {
-                if (cudaEventSynchronize(ev[b]) != cudaSuccess) { ok = false; break; }
+                cudaError_t ce = cudaEventSynchronize(ev[b]);
+                if (ce != cudaSuccess) {
+                    if (err_out) *err_out = std::string("cudaEventSynchronize failed: ") + cudaGetErrorString(ce);
+                    ok = false; break;
+                }
                 ev_pend[b] = false;
             }
             size_t n = (size_t)std::min<uint64_t>(total_bytes - off, CHUNK);
             uint8_t* buf = pinned + (size_t)b * CHUNK;
-            if (!cow_pread_all(fd, buf, n, file_off + off)) { ok = false; break; }
-            if (cudaMemcpyAsync(dst_dev + off, buf, n, cudaMemcpyHostToDevice, exec_stream) != cudaSuccess) {
+            if (!cow_pread_all(fd, buf, n, file_off + off)) {
+                if (err_out) *err_out = "cow_pread_all failed (errno=" + std::to_string(errno) + ")";
+                ok = false; break;
+            }
+            cudaError_t ce = cudaMemcpyAsync(dst_dev + off, buf, n, cudaMemcpyHostToDevice, exec_stream);
+            if (ce != cudaSuccess) {
+                if (err_out) *err_out = std::string("cudaMemcpyAsync failed: ") + cudaGetErrorString(ce);
                 ok = false; break;
             }
             cudaEventRecord(ev[b], exec_stream);
@@ -549,7 +569,11 @@ struct VmInstance {
             off += n;
             b ^= 1;
         }
-        cudaStreamSynchronize(exec_stream);
+        cudaError_t se = cudaStreamSynchronize(exec_stream);
+        if (ok && se != cudaSuccess) {
+            if (err_out) *err_out = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+            ok = false;
+        }
         if (ev[0]) cudaEventDestroy(ev[0]);
         if (ev[1]) cudaEventDestroy(ev[1]);
         if (is_pinned) cudaFreeHost(pinned);
@@ -612,8 +636,9 @@ struct VmInstance {
         // Pipeline heavy CUDA allocations + snapshot/kernel PCIe DMA through bounded semaphore (max 4 concurrent)
         DmaPermit dma_permit(g_dma_sem);
 
-        if (cudaStreamCreateWithFlags(&exec_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            err_out = "cudaStreamCreateWithFlags failed";
+        cudaError_t st_err = cudaStreamCreateWithFlags(&exec_stream, cudaStreamNonBlocking);
+        if (st_err != cudaSuccess) {
+            err_out = std::string("cudaStreamCreateWithFlags failed: ") + cudaGetErrorString(st_err);
             return false;
         }
 
@@ -729,8 +754,9 @@ struct VmInstance {
             snap_off += cpu_bytes;
             for (uint32_t i = 0; i < spec.cpus; ++i) h_cpus[i].tlb_gen = 0;
 
-            if (!stream_file_to_vram(snap_fd_guard.fd, snap_off, d_ram, ram_size)) {
-                err_out = "Failed streaming snapshot RAM into VRAM";
+            std::string dma_err;
+            if (!stream_file_to_vram(snap_fd_guard.fd, snap_off, d_ram, ram_size, &dma_err)) {
+                err_out = "Failed streaming snapshot RAM into VRAM" + (dma_err.empty() ? "" : (": " + dma_err));
                 cleanup(false);
                 return false;
             }
@@ -1097,7 +1123,15 @@ struct VmInstance {
             if (prev_counted_harts) {
                 kernel_count_running<<<1, cnt_threads, 0, exec_stream>>>(d_vm);
             }
-            cudaStreamSynchronize(exec_stream);
+            cudaError_t sync_err = cudaStreamSynchronize(exec_stream);
+            if (sync_err != cudaSuccess) {
+                fprintf(stderr, "[gpuvmd] FATAL CUDA error on VM '%s' (cpus=%u, slice=%llu, jit_blks=%u, mega=%d): %s (%d)\n",
+                        spec.vm_id.c_str(), spec.cpus, (unsigned long long)slice_idx,
+                        jit.active_blocks, (int)ran_megakernel, cudaGetErrorString(sync_err), (int)sync_err);
+                std::lock_guard<std::mutex> lk(state_mtx);
+                vm_state = "error";
+                break;
+            }
             slice_idx++;
         }
 
