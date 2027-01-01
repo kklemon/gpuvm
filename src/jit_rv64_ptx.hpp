@@ -231,14 +231,20 @@ public:
             fprintf(stderr, "[ApexJIT] Warning: no current CUDA driver context\n");
             return false;
         }
-        cudaMemcpy(&d_prof_counts, &d_vm->prof_counts, sizeof(uint32_t*), cudaMemcpyDeviceToHost);
-
-        if (cudaMalloc(&d_smem_ht, apex::SMEM_HT_SIZE * sizeof(uint64_t)) != cudaSuccess) {
-            d_smem_ht = nullptr;
+        if (cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            copy_stream = nullptr;
             cudaGetLastError();
             return false;
         }
-        cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
+        cudaMemcpyAsync(&d_prof_counts, &d_vm->prof_counts, sizeof(uint32_t*), cudaMemcpyDeviceToHost, copy_stream);
+
+        if (cudaMalloc(&d_smem_ht, apex::SMEM_HT_SIZE * sizeof(uint64_t)) != cudaSuccess) {
+            d_smem_ht = nullptr;
+            cudaStreamDestroy(copy_stream); copy_stream = nullptr;
+            cudaGetLastError();
+            return false;
+        }
+        cudaMemsetAsync(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t), copy_stream);
 
         size_t num_pages = (size_t)(ram_size >> 12);
         sub_bmap_words = (num_pages + 1) / 2;
@@ -246,11 +252,12 @@ public:
             d_sub_bmap = nullptr;
             cudaFree(d_smem_ht);
             d_smem_ht = nullptr;
+            cudaStreamDestroy(copy_stream); copy_stream = nullptr;
             cudaGetLastError();
             return false;
         }
-        cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
-        cudaMemcpy(&d_vm->jit_sub_bitmap, &d_sub_bmap, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+        cudaMemsetAsync(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t), copy_stream);
+        cudaMemcpyAsync(&d_vm->jit_sub_bitmap, &d_sub_bmap, sizeof(uint32_t*), cudaMemcpyHostToDevice, copy_stream);
 
         // Allocate Persistent VRAM L2 host_delta TLB (2048 entries/vCPU for <=64c, 512 for >64c)
         jit_tlb_entries = (num_cpus <= 64u) ? 2048u : 512u;
@@ -258,18 +265,17 @@ public:
         size_t ep_bytes  = (size_t)num_cpus * 16ULL;
         if (cudaMalloc(&d_jit_tlb, tlb_bytes) == cudaSuccess &&
             cudaMalloc(&d_jit_tlb_epoch, ep_bytes) == cudaSuccess) {
-            cudaMemset(d_jit_tlb_epoch, 0, ep_bytes);
-            cudaMemcpy(&d_vm->jit_tlb, &d_jit_tlb, sizeof(uint64_t*), cudaMemcpyHostToDevice);
-            cudaMemcpy(&d_vm->jit_tlb_epoch, &d_jit_tlb_epoch, sizeof(uint64_t*), cudaMemcpyHostToDevice);
-            cudaMemcpy(&d_vm->jit_tlb_entries, &jit_tlb_entries, sizeof(uint32_t), cudaMemcpyHostToDevice);
+            cudaMemsetAsync(d_jit_tlb_epoch, 0, ep_bytes, copy_stream);
+            cudaMemcpyAsync(&d_vm->jit_tlb, &d_jit_tlb, sizeof(uint64_t*), cudaMemcpyHostToDevice, copy_stream);
+            cudaMemcpyAsync(&d_vm->jit_tlb_epoch, &d_jit_tlb_epoch, sizeof(uint64_t*), cudaMemcpyHostToDevice, copy_stream);
+            cudaMemcpyAsync(&d_vm->jit_tlb_entries, &jit_tlb_entries, sizeof(uint32_t), cudaMemcpyHostToDevice, copy_stream);
         } else {
             if (d_jit_tlb) { cudaFree(d_jit_tlb); d_jit_tlb = nullptr; }
             if (d_jit_tlb_epoch) { cudaFree(d_jit_tlb_epoch); d_jit_tlb_epoch = nullptr; }
             jit_tlb_entries = 0;
             cudaGetLastError();
         }
-
-        cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
+        cudaStreamSynchronize(copy_stream);
         // Precompile (or warm-cache load in <0.5ms) relocatable megakernel asynchronously!
         apex::megakernel::start_precompile_async(sm_major, sm_minor, num_cpus > 1u);
         stop_flag.store(false);

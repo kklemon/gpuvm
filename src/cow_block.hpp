@@ -348,7 +348,8 @@ public:
                         const std::string& path,
                         uint64_t req_logical_size,
                         uint32_t cow_vram_mib,
-                        std::string* err_out = nullptr) {
+                        std::string* err_out = nullptr,
+                        cudaStream_t stream = nullptr) {
         shutdown();
         if (!base_img || !base_img->d_vram || base_img->size == 0) {
             if (err_out) *err_out = "Invalid shared golden image";
@@ -455,12 +456,15 @@ public:
         h_chunk_to_vram_slot.assign(hdr.num_chunks, COW_UNMAPPED);
         h_chunk_buf.resize(COW_CHUNK_SIZE);
 
-        cudaMemset(d_cow_slot_dirty_gen, 0, (size_t)cow_max_slots * sizeof(uint32_t));
+        cudaMemsetAsync(d_cow_slot_dirty_gen, 0, (size_t)cow_max_slots * sizeof(uint32_t), stream);
         initial_alloc_cnt = 0u;
         initial_overflow  = false;
 
         if (exists && hdr.allocated_slots > 0) {
             std::vector<uint32_t> h_cow_map(hdr.num_chunks, COW_UNMAPPED);
+            uint32_t preload_cap = std::min<uint32_t>(hdr.allocated_slots, cow_max_slots);
+            std::vector<uint8_t> preload_buf;
+            preload_buf.reserve((size_t)preload_cap * COW_CHUNK_SIZE);
             for (uint32_t c = 0; c < hdr.num_chunks; ++c) {
                 uint32_t fslot = slot_map[c];
                 if (fslot == COW_UNMAPPED) continue;
@@ -472,8 +476,7 @@ public:
                         if (err_out) *err_out = "Failed to preload CoW chunk from file";
                         return false;
                     }
-                    cudaMemcpy(d_cow_pool + (size_t)ps * COW_CHUNK_SIZE,
-                               h_chunk_buf.data(), COW_CHUNK_SIZE, cudaMemcpyHostToDevice);
+                    preload_buf.insert(preload_buf.end(), h_chunk_buf.begin(), h_chunk_buf.end());
                     h_cow_map[c]            = ps;
                     h_slot_chunk[ps]        = c;
                     h_chunk_to_vram_slot[c] = ps;
@@ -482,13 +485,19 @@ public:
                     initial_overflow = true;
                 }
             }
-            cudaMemcpy(d_cow_map, h_cow_map.data(),
-                       (size_t)hdr.num_chunks * sizeof(uint32_t), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_cow_slot_chunk, h_slot_chunk.data(),
-                       (size_t)cow_max_slots * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            if (!preload_buf.empty()) {
+                cudaMemcpyAsync(d_cow_pool, preload_buf.data(), preload_buf.size(),
+                                cudaMemcpyHostToDevice, stream);
+            }
+            cudaMemcpyAsync(d_cow_map, h_cow_map.data(),
+                            (size_t)hdr.num_chunks * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_cow_slot_chunk, h_slot_chunk.data(),
+                            (size_t)cow_max_slots * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+            cudaStreamSynchronize(stream);
         } else {
-            cudaMemset(d_cow_map, 0xFF, (size_t)hdr.num_chunks * sizeof(uint32_t));
-            cudaMemset(d_cow_slot_chunk, 0xFF, (size_t)cow_max_slots * sizeof(uint32_t));
+            cudaMemsetAsync(d_cow_map, 0xFF, (size_t)hdr.num_chunks * sizeof(uint32_t), stream);
+            cudaMemsetAsync(d_cow_slot_chunk, 0xFF, (size_t)cow_max_slots * sizeof(uint32_t), stream);
+            cudaStreamSynchronize(stream);
         }
 
         return true;

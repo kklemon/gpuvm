@@ -705,7 +705,7 @@ struct VmInstance {
                 std::memcpy(&snap_sectors, snap_hdr.virtio_regs[0].config + 0, 8);
                 if (snap_sectors > 0) req_log_sz = snap_sectors * 512ULL;
             }
-            if (!cow_blk.open_or_create(golden_img, spec.cow_path, req_log_sz, spec.cow_vram_mib, &err_out)) {
+            if (!cow_blk.open_or_create(golden_img, spec.cow_path, req_log_sz, spec.cow_vram_mib, &err_out, exec_stream)) {
                 cleanup(false);
                 return false;
             }
@@ -1103,7 +1103,7 @@ struct VmInstance {
                         launch_arch_d_fallback(d_vm, spec.cpus, 4096u, true, exec_stream, true);
                     }
                 } else if (jit.is_megakernel_active()) {
-                    uint32_t mega_steps = multi_vm ? 500000u : 2000000u;
+                    uint32_t mega_steps = multi_vm ? 200000u : 2000000u;
                     jit.launch(spec.cpus, mega_steps, false, exec_stream, pack_vpcta);
                     ran_megakernel = true;
                 } else {
