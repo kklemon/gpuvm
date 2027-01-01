@@ -11,8 +11,11 @@
 #include <cuda.h>
 #include <nvPTXCompiler.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -41,6 +44,37 @@ using namespace gpuvm;
 // ============================================================================
 
 static constexpr uint32_t MACRO_SREGS_STRIDE = 432u; // 16-byte aligned (368B ctx + 64B WT mailbox)
+
+// Process-wide concurrency gate for nvPTXCompilerCompile: prevents 15+ concurrent VMs
+// from spawning 1,000+ simultaneous ptxas threads and deduplicates identical shards via cache!
+struct PtxCompileGate {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    int                     permits = 16;
+    void acquire() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [this]() { return permits > 0; });
+        --permits;
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ++permits;
+        }
+        cv.notify_one();
+    }
+};
+inline PtxCompileGate& global_ptx_compile_gate() {
+    static PtxCompileGate gate;
+    return gate;
+}
+struct PtxCompilePermit {
+    PtxCompileGate& g;
+    PtxCompilePermit() : g(global_ptx_compile_gate()) { g.acquire(); }
+    ~PtxCompilePermit() { g.release(); }
+    PtxCompilePermit(const PtxCompilePermit&) = delete;
+    PtxCompilePermit& operator=(const PtxCompilePermit&) = delete;
+};
 
 struct MacroShardDesc {
     uint32_t shard_id = 0;
@@ -3033,7 +3067,8 @@ inline MacroCompileResult compile_apex_macro_sharded(
     uint32_t max_vcpus_per_cta = 32,
     bool allow_fp32_native = false,
     uint32_t max_insns_per_shard = 0,
-    bool defer_link = false)
+    bool defer_link = false,
+    const std::atomic<bool>* cancel_flag = nullptr)
 {
     MacroCompileResult out;
     auto t0 = std::chrono::steady_clock::now();
@@ -3103,65 +3138,85 @@ inline MacroCompileResult compile_apex_macro_sharded(
     std::string arch_opt = "--gpu-name=sm_" + std::to_string(cfg.sm_major) + std::to_string(cfg.sm_minor);
     std::string opt_lvl  = "--opt-level=" + std::to_string(cfg.ptx_opt_level);
 
+    std::atomic<size_t> next_idx{0};
+    size_t n_workers = std::min<size_t>(ptxs.size(), 16u);
     std::vector<std::thread> workers;
-    workers.reserve(ptxs.size());
-    for (size_t i = 0; i < ptxs.size(); ++i) {
-        workers.emplace_back([&, i]() {
-            apex::cache::CacheMeta cm{};
-            if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
-                                          true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
-                regs[i]   = cm.regs_used;
-                spills[i] = cm.spill_stores + cm.spill_loads;
-                stacks[i] = cm.stack_bytes;
-                return;
-            }
-            std::vector<const char*> opts = { arch_opt.c_str(), opt_lvl.c_str(), "--compile-only", "--verbose" };
-            if (cfg.disable_opt_const) opts.push_back("--disable-optimizer-constants");
-            if (cfg.smp_coherent) {
-                opts.push_back("--def-load-cache=cg");
-                opts.push_back("--def-store-cache=cg");
-            }
-            nvPTXCompilerHandle comp = nullptr;
-            if (nvPTXCompilerCreate(&comp, ptxs[i].size(), ptxs[i].c_str()) == NVPTXCOMPILE_SUCCESS) {
-                if (nvPTXCompilerCompile(comp, (int)opts.size(), opts.data()) == NVPTXCOMPILE_SUCCESS) {
-                    size_t sz = 0; nvPTXCompilerGetCompiledProgramSize(comp, &sz);
-                    cubins[i].resize(sz);
-                    nvPTXCompilerGetCompiledProgram(comp, cubins[i].data());
-                    size_t isz = 0; nvPTXCompilerGetInfoLogSize(comp, &isz);
-                    int st_sp = 0, ld_sp = 0;
-                    if (isz > 0) {
-                        std::string ilog(isz, '\0');
-                        nvPTXCompilerGetInfoLog(comp, &ilog[0]);
-                        if (const char* p = std::strstr(ilog.c_str(), "Used ")) std::sscanf(p, "Used %d registers", &regs[i]);
-                        if (const char* p = std::strstr(ilog.c_str(), "bytes stack frame")) {
-                            const char* q = p;
-                            while (q > ilog.c_str() && *(q - 1) == ' ') --q;
-                            while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
-                            std::sscanf(q, "%d bytes stack frame", &stacks[i]);
-                        }
-                        if (const char* p = std::strstr(ilog.c_str(), "bytes spill stores")) {
-                            const char* q = p;
-                            while (q > ilog.c_str() && *(q - 1) == ' ') --q;
-                            while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
-                            std::sscanf(q, "%d bytes spill stores, %d bytes spill loads", &st_sp, &ld_sp);
-                            spills[i] = st_sp + ld_sp;
-                        }
-                    }
-                    cm.regs_used    = regs[i];
-                    cm.spill_stores = st_sp;
-                    cm.spill_loads  = ld_sp;
-                    cm.stack_bytes  = stacks[i];
-                    apex::cache::store_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
-                                             true, cfg.disable_opt_const, cubins[i], cm, cfg.smp_coherent);
-                } else {
-                    size_t lsz = 0; nvPTXCompilerGetErrorLogSize(comp, &lsz);
-                    if (lsz > 0) { errs[i].resize(lsz); nvPTXCompilerGetErrorLog(comp, &errs[i][0]); }
+    workers.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            while (true) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
+                size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= ptxs.size()) break;
+                apex::cache::CacheMeta cm{};
+                if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                              true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
+                    regs[i]   = cm.regs_used;
+                    spills[i] = cm.spill_stores + cm.spill_loads;
+                    stacks[i] = cm.stack_bytes;
+                    continue;
                 }
-                nvPTXCompilerDestroy(&comp);
+                PtxCompilePermit permit;
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
+                if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                              true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
+                    regs[i]   = cm.regs_used;
+                    spills[i] = cm.spill_stores + cm.spill_loads;
+                    stacks[i] = cm.stack_bytes;
+                    continue;
+                }
+                std::vector<const char*> opts = { arch_opt.c_str(), opt_lvl.c_str(), "--compile-only", "--verbose" };
+                if (cfg.disable_opt_const) opts.push_back("--disable-optimizer-constants");
+                if (cfg.smp_coherent) {
+                    opts.push_back("--def-load-cache=cg");
+                    opts.push_back("--def-store-cache=cg");
+                }
+                nvPTXCompilerHandle comp = nullptr;
+                if (nvPTXCompilerCreate(&comp, ptxs[i].size(), ptxs[i].c_str()) == NVPTXCOMPILE_SUCCESS) {
+                    if (nvPTXCompilerCompile(comp, (int)opts.size(), opts.data()) == NVPTXCOMPILE_SUCCESS) {
+                        size_t sz = 0; nvPTXCompilerGetCompiledProgramSize(comp, &sz);
+                        cubins[i].resize(sz);
+                        nvPTXCompilerGetCompiledProgram(comp, cubins[i].data());
+                        size_t isz = 0; nvPTXCompilerGetInfoLogSize(comp, &isz);
+                        int st_sp = 0, ld_sp = 0;
+                        if (isz > 0) {
+                            std::string ilog(isz, '\0');
+                            nvPTXCompilerGetInfoLog(comp, &ilog[0]);
+                            if (const char* p = std::strstr(ilog.c_str(), "Used ")) std::sscanf(p, "Used %d registers", &regs[i]);
+                            if (const char* p = std::strstr(ilog.c_str(), "bytes stack frame")) {
+                                const char* q = p;
+                                while (q > ilog.c_str() && *(q - 1) == ' ') --q;
+                                while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
+                                std::sscanf(q, "%d bytes stack frame", &stacks[i]);
+                            }
+                            if (const char* p = std::strstr(ilog.c_str(), "bytes spill stores")) {
+                                const char* q = p;
+                                while (q > ilog.c_str() && *(q - 1) == ' ') --q;
+                                while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
+                                std::sscanf(q, "%d bytes spill stores, %d bytes spill loads", &st_sp, &ld_sp);
+                                spills[i] = st_sp + ld_sp;
+                            }
+                        }
+                        cm.regs_used    = regs[i];
+                        cm.spill_stores = st_sp;
+                        cm.spill_loads  = ld_sp;
+                        cm.stack_bytes  = stacks[i];
+                        apex::cache::store_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                                 true, cfg.disable_opt_const, cubins[i], cm, cfg.smp_coherent);
+                    } else {
+                        size_t lsz = 0; nvPTXCompilerGetErrorLogSize(comp, &lsz);
+                        if (lsz > 0) { errs[i].resize(lsz); nvPTXCompilerGetErrorLog(comp, &errs[i][0]); }
+                    }
+                    nvPTXCompilerDestroy(&comp);
+                }
             }
         });
     }
     for (auto& th : workers) th.join();
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        out.err = "Cancelled";
+        return out;
+    }
 
     auto t2 = std::chrono::steady_clock::now();
     out.par_comp_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -3284,7 +3339,8 @@ inline MacroCompileResult compile_append_macro_shards(
     uint32_t max_vcpus_per_cta = 4,
     int32_t replace_sid = -1,
     std::vector<CachedMacroShard>* out_fifo_evicted = nullptr,
-    bool defer_link = false)
+    bool defer_link = false,
+    const std::atomic<bool>* cancel_flag = nullptr)
 {
     MacroCompileResult out;
     auto t0 = std::chrono::steady_clock::now();
@@ -3414,65 +3470,85 @@ inline MacroCompileResult compile_append_macro_shards(
     std::string arch_opt = "--gpu-name=sm_" + std::to_string(cfg.sm_major) + std::to_string(cfg.sm_minor);
     std::string opt_lvl  = "--opt-level=" + std::to_string(cfg.ptx_opt_level);
 
+    std::atomic<size_t> next_idx{0};
+    size_t n_workers = std::min<size_t>(ptxs.size(), 16u);
     std::vector<std::thread> workers;
-    workers.reserve(ptxs.size());
-    for (size_t i = 0; i < ptxs.size(); ++i) {
-        workers.emplace_back([&, i]() {
-            apex::cache::CacheMeta cm{};
-            if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
-                                          true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
-                regs[i]   = cm.regs_used;
-                spills[i] = cm.spill_stores + cm.spill_loads;
-                stacks[i] = cm.stack_bytes;
-                return;
-            }
-            std::vector<const char*> opts = { arch_opt.c_str(), opt_lvl.c_str(), "--compile-only", "--verbose" };
-            if (cfg.disable_opt_const) opts.push_back("--disable-optimizer-constants");
-            if (cfg.smp_coherent) {
-                opts.push_back("--def-load-cache=cg");
-                opts.push_back("--def-store-cache=cg");
-            }
-            nvPTXCompilerHandle comp = nullptr;
-            if (nvPTXCompilerCreate(&comp, ptxs[i].size(), ptxs[i].c_str()) == NVPTXCOMPILE_SUCCESS) {
-                if (nvPTXCompilerCompile(comp, (int)opts.size(), opts.data()) == NVPTXCOMPILE_SUCCESS) {
-                    size_t sz = 0; nvPTXCompilerGetCompiledProgramSize(comp, &sz);
-                    cubins[i].resize(sz);
-                    nvPTXCompilerGetCompiledProgram(comp, cubins[i].data());
-                    size_t isz = 0; nvPTXCompilerGetInfoLogSize(comp, &isz);
-                    int st_sp = 0, ld_sp = 0;
-                    if (isz > 0) {
-                        std::string ilog(isz, '\0');
-                        nvPTXCompilerGetInfoLog(comp, &ilog[0]);
-                        if (const char* p = std::strstr(ilog.c_str(), "Used ")) std::sscanf(p, "Used %d registers", &regs[i]);
-                        if (const char* p = std::strstr(ilog.c_str(), "bytes stack frame")) {
-                            const char* q = p;
-                            while (q > ilog.c_str() && *(q - 1) == ' ') --q;
-                            while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
-                            std::sscanf(q, "%d bytes stack frame", &stacks[i]);
-                        }
-                        if (const char* p = std::strstr(ilog.c_str(), "bytes spill stores")) {
-                            const char* q = p;
-                            while (q > ilog.c_str() && *(q - 1) == ' ') --q;
-                            while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
-                            std::sscanf(q, "%d bytes spill stores, %d bytes spill loads", &st_sp, &ld_sp);
-                            spills[i] = st_sp + ld_sp;
-                        }
-                    }
-                    cm.regs_used    = regs[i];
-                    cm.spill_stores = st_sp;
-                    cm.spill_loads  = ld_sp;
-                    cm.stack_bytes  = stacks[i];
-                    apex::cache::store_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
-                                             true, cfg.disable_opt_const, cubins[i], cm, cfg.smp_coherent);
-                } else {
-                    size_t lsz = 0; nvPTXCompilerGetErrorLogSize(comp, &lsz);
-                    if (lsz > 0) { errs[i].resize(lsz); nvPTXCompilerGetErrorLog(comp, &errs[i][0]); }
+    workers.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            while (true) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
+                size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= ptxs.size()) break;
+                apex::cache::CacheMeta cm{};
+                if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                              true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
+                    regs[i]   = cm.regs_used;
+                    spills[i] = cm.spill_stores + cm.spill_loads;
+                    stacks[i] = cm.stack_bytes;
+                    continue;
                 }
-                nvPTXCompilerDestroy(&comp);
+                PtxCompilePermit permit;
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
+                if (apex::cache::lookup_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                              true, cfg.disable_opt_const, cubins[i], &cm, cfg.smp_coherent)) {
+                    regs[i]   = cm.regs_used;
+                    spills[i] = cm.spill_stores + cm.spill_loads;
+                    stacks[i] = cm.stack_bytes;
+                    continue;
+                }
+                std::vector<const char*> opts = { arch_opt.c_str(), opt_lvl.c_str(), "--compile-only", "--verbose" };
+                if (cfg.disable_opt_const) opts.push_back("--disable-optimizer-constants");
+                if (cfg.smp_coherent) {
+                    opts.push_back("--def-load-cache=cg");
+                    opts.push_back("--def-store-cache=cg");
+                }
+                nvPTXCompilerHandle comp = nullptr;
+                if (nvPTXCompilerCreate(&comp, ptxs[i].size(), ptxs[i].c_str()) == NVPTXCOMPILE_SUCCESS) {
+                    if (nvPTXCompilerCompile(comp, (int)opts.size(), opts.data()) == NVPTXCOMPILE_SUCCESS) {
+                        size_t sz = 0; nvPTXCompilerGetCompiledProgramSize(comp, &sz);
+                        cubins[i].resize(sz);
+                        nvPTXCompilerGetCompiledProgram(comp, cubins[i].data());
+                        size_t isz = 0; nvPTXCompilerGetInfoLogSize(comp, &isz);
+                        int st_sp = 0, ld_sp = 0;
+                        if (isz > 0) {
+                            std::string ilog(isz, '\0');
+                            nvPTXCompilerGetInfoLog(comp, &ilog[0]);
+                            if (const char* p = std::strstr(ilog.c_str(), "Used ")) std::sscanf(p, "Used %d registers", &regs[i]);
+                            if (const char* p = std::strstr(ilog.c_str(), "bytes stack frame")) {
+                                const char* q = p;
+                                while (q > ilog.c_str() && *(q - 1) == ' ') --q;
+                                while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
+                                std::sscanf(q, "%d bytes stack frame", &stacks[i]);
+                            }
+                            if (const char* p = std::strstr(ilog.c_str(), "bytes spill stores")) {
+                                const char* q = p;
+                                while (q > ilog.c_str() && *(q - 1) == ' ') --q;
+                                while (q > ilog.c_str() && *(q - 1) >= '0' && *(q - 1) <= '9') --q;
+                                std::sscanf(q, "%d bytes spill stores, %d bytes spill loads", &st_sp, &ld_sp);
+                                spills[i] = st_sp + ld_sp;
+                            }
+                        }
+                        cm.regs_used    = regs[i];
+                        cm.spill_stores = st_sp;
+                        cm.spill_loads  = ld_sp;
+                        cm.stack_bytes  = stacks[i];
+                        apex::cache::store_cubin(ptxs[i], cfg.sm_major, cfg.sm_minor, cfg.ptx_opt_level,
+                                                 true, cfg.disable_opt_const, cubins[i], cm, cfg.smp_coherent);
+                    } else {
+                        size_t lsz = 0; nvPTXCompilerGetErrorLogSize(comp, &lsz);
+                        if (lsz > 0) { errs[i].resize(lsz); nvPTXCompilerGetErrorLog(comp, &errs[i][0]); }
+                    }
+                    nvPTXCompilerDestroy(&comp);
+                }
             }
         });
     }
     for (auto& th : workers) th.join();
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        out.err = "Cancelled";
+        return out;
+    }
 
     auto t2 = std::chrono::steady_clock::now();
     out.par_comp_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();

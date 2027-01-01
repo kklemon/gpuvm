@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -25,15 +26,19 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -318,11 +323,64 @@ static std::string query_param(const std::string& query, const std::string& key)
 }
 
 // ============================================================================
-// Process-Wide Daemon Globals
+// Process-Wide Daemon Globals & Concurrency Primitives
 // ============================================================================
-static std::atomic<bool> g_daemon_stop{false};
-static std::atomic<uint32_t> g_active_vms{0};
-static NvencSessionPool g_nvenc_pool;
+class CountingSemaphore {
+    std::mutex              mtx_;
+    std::condition_variable cv_;
+    int                     count_;
+public:
+    explicit CountingSemaphore(int initial) : count_(initial) {}
+    void acquire() {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [this]() { return count_ > 0; });
+        --count_;
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++count_;
+        }
+        cv_.notify_one();
+    }
+};
+
+struct DmaPermit {
+    CountingSemaphore& sem;
+    bool               held = false;
+    explicit DmaPermit(CountingSemaphore& s) : sem(s) {
+        sem.acquire();
+        held = true;
+    }
+    void release() {
+        if (held) {
+            held = false;
+            sem.release();
+        }
+    }
+    ~DmaPermit() { release(); }
+    DmaPermit(const DmaPermit&) = delete;
+    DmaPermit& operator=(const DmaPermit&) = delete;
+};
+
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f = -1) : fd(f) {}
+    void reset(int f = -1) {
+        if (fd >= 0) ::close(fd);
+        fd = f;
+    }
+    ~FdGuard() { reset(-1); }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+};
+
+static constexpr int kMaxConcurrentDma = 4;
+static CountingSemaphore      g_dma_sem(kMaxConcurrentDma);
+static std::atomic<uint64_t>  g_snap_tmp_seq{0};
+static std::atomic<bool>      g_daemon_stop{false};
+static std::atomic<uint32_t>  g_active_vms{0};
+static NvencSessionPool       g_nvenc_pool;
 
 // ============================================================================
 // VM Create Config & Live Multi-Tenant VmInstance
@@ -388,13 +446,16 @@ struct VmInstance {
     std::mutex  console_mtx;
     std::string console_ring;
 
-    // Live execution & pause coordination (for clean snapshots!)
-    std::atomic<bool> stop_requested{false};
-    std::atomic<bool> io_stop{false};
-    std::atomic<bool> cleaned_up{false};
-    std::atomic<int>  active_ws_handlers{0};
-    std::mutex        state_mtx;
-    std::string       vm_state = "starting";
+    // Live execution, per-VM lifecycle serialization & pause coordination (for clean snapshots & DELETE races!)
+    std::atomic<bool>         stopping{false};
+    std::atomic<bool>         stop_requested{false};
+    std::atomic<bool>         io_stop{false};
+    std::atomic<bool>         cleaned_up{false};
+    std::atomic<int>          active_ws_handlers{0};
+    mutable std::shared_mutex lifecycle_mtx;
+    std::mutex                snap_mtx;
+    std::mutex                state_mtx;
+    std::string               vm_state = "starting";
 
     std::mutex              pause_mtx;
     std::condition_variable pause_cv;
@@ -503,15 +564,14 @@ struct VmInstance {
 
         bool loading_snapshot = !spec.snapshot_path.empty();
         VmSnapshotHeader snap_hdr{};
-        int snap_fd = -1;
+        FdGuard snap_fd_guard(-1);
         uint64_t snap_off = 0;
 
         if (loading_snapshot) {
-            snap_fd = ::open(spec.snapshot_path.c_str(), O_RDONLY);
-            if (snap_fd < 0 ||
-                !cow_pread_all(snap_fd, &snap_hdr, sizeof(snap_hdr), 0) ||
+            snap_fd_guard.reset(::open(spec.snapshot_path.c_str(), O_RDONLY));
+            if (snap_fd_guard.fd < 0 ||
+                !cow_pread_all(snap_fd_guard.fd, &snap_hdr, sizeof(snap_hdr), 0) ||
                 snap_hdr.magic != VM_SNAPSHOT_MAGIC) {
-                if (snap_fd >= 0) ::close(snap_fd);
                 err_out = "Failed to read valid snapshot header: " + spec.snapshot_path;
                 return false;
             }
@@ -543,22 +603,22 @@ struct VmInstance {
         }
 
         if (spec.cpus < 1 || spec.cpus > MAX_CPUS || ram_size < 64ULL * 1024 * 1024) {
-            if (snap_fd >= 0) ::close(snap_fd);
             err_out = "Invalid cpus or ram_mib";
             return false;
         }
 
         choose_metadata_sizes();
 
+        // Pipeline heavy CUDA allocations + snapshot/kernel PCIe DMA through bounded semaphore (max 4 concurrent)
+        DmaPermit dma_permit(g_dma_sem);
+
         if (cudaStreamCreateWithFlags(&exec_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            if (snap_fd >= 0) ::close(snap_fd);
             err_out = "cudaStreamCreateWithFlags failed";
             return false;
         }
 
         // Allocate guest RAM (skip redundant cudaMemset when restoring snapshot!)
         if (cudaMalloc(&d_ram, ram_size) != cudaSuccess) {
-            if (snap_fd >= 0) ::close(snap_fd);
             err_out = "cudaMalloc(d_ram) failed (insufficient VRAM)";
             cleanup(false);
             return false;
@@ -571,7 +631,6 @@ struct VmInstance {
         if (fb_bytes > PHYS_FB_MAX_SIZE) fb_bytes = PHYS_FB_MAX_SIZE;
         if (fb_bytes > 0) {
             if (cudaMalloc(&d_fb, fb_bytes) != cudaSuccess) {
-                if (snap_fd >= 0) ::close(snap_fd);
                 err_out = "cudaMalloc(d_fb) failed";
                 cleanup(false);
                 return false;
@@ -592,7 +651,6 @@ struct VmInstance {
             cudaMalloc(&d_vm, sizeof(VmState)) != cudaSuccess ||
             cudaHostAlloc(&h_bridge, sizeof(HostBridge), cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(&d_bridge, h_bridge, 0) != cudaSuccess) {
-            if (snap_fd >= 0) ::close(snap_fd);
             err_out = "Failed to allocate VM CUDA metadata buffers";
             cleanup(false);
             return false;
@@ -623,7 +681,6 @@ struct VmInstance {
                 if (snap_sectors > 0) req_log_sz = snap_sectors * 512ULL;
             }
             if (!cow_blk.open_or_create(golden_img, spec.cow_path, req_log_sz, spec.cow_vram_mib, &err_out)) {
-                if (snap_fd >= 0) ::close(snap_fd);
                 cleanup(false);
                 return false;
             }
@@ -664,8 +721,7 @@ struct VmInstance {
         if (loading_snapshot) {
             linux_sbi_mode = (snap_hdr.linux_sbi_mode != 0);
             size_t cpu_bytes = sizeof(CpuState) * spec.cpus;
-            if (!cow_pread_all(snap_fd, h_cpus.data(), cpu_bytes, snap_off)) {
-                ::close(snap_fd);
+            if (!cow_pread_all(snap_fd_guard.fd, h_cpus.data(), cpu_bytes, snap_off)) {
                 err_out = "Truncated snapshot CPU state";
                 cleanup(false);
                 return false;
@@ -673,8 +729,7 @@ struct VmInstance {
             snap_off += cpu_bytes;
             for (uint32_t i = 0; i < spec.cpus; ++i) h_cpus[i].tlb_gen = 0;
 
-            if (!stream_file_to_vram(snap_fd, snap_off, d_ram, ram_size)) {
-                ::close(snap_fd);
+            if (!stream_file_to_vram(snap_fd_guard.fd, snap_off, d_ram, ram_size)) {
                 err_out = "Failed streaming snapshot RAM into VRAM";
                 cleanup(false);
                 return false;
@@ -682,10 +737,9 @@ struct VmInstance {
             snap_off += ram_size;
 
             if (fb_bytes > 0 && d_fb) {
-                stream_file_to_vram(snap_fd, snap_off, (uint8_t*)d_fb, fb_bytes);
+                stream_file_to_vram(snap_fd_guard.fd, snap_off, (uint8_t*)d_fb, fb_bytes);
             }
-            ::close(snap_fd);
-            snap_fd = -1;
+            snap_fd_guard.reset(-1);
 
             // Restore VirtIO & UART state
             std::memcpy((void*)h_bridge->virtio, snap_hdr.virtio_regs, sizeof(snap_hdr.virtio_regs));
@@ -767,7 +821,7 @@ struct VmInstance {
         h_vm.prof_counts    = d_prof_counts;
         h_vm.jit_hash_mask  = jit_entries - 1u;
         h_vm.jit_enabled    = 1u;
-        h_vm.jit_hot_thresh = (spec.cpus >= 64u) ? 48u : 256u;
+        h_vm.jit_hot_thresh = (spec.cpus >= 64u || loading_snapshot) ? 48u : 256u;
         h_vm.time_shift     = loading_snapshot ? snap_hdr.time_shift : time_shift;
         time_shift          = h_vm.time_shift;
         h_vm.time_warp_ticks = loading_snapshot ? snap_hdr.saved_time_ticks : 0ULL;
@@ -833,12 +887,18 @@ struct VmInstance {
         // Start Arch D Async PTX->SASS JIT with per-VM jit_entries!
         h_jit_bmap.assign(bmap_words, 0u);
         virtio.attach_jit_smc(d_jit_bmap, h_jit_bmap.data(), &dma_smc_flag);
-        jit.init(d_vm, d_ram, ram_size, d_jit_table, d_jit_bmap, h_jit_bmap.data(),
-                 sm_major, sm_minor, spec.cpus, h_bridge, jit_entries);
+        if (!jit.init(d_vm, d_ram, ram_size, d_jit_table, d_jit_bmap, h_jit_bmap.data(),
+                      sm_major, sm_minor, spec.cpus, h_bridge, jit_entries)) {
+            err_out = "Failed to initialize JIT (insufficient VRAM)";
+            cleanup(false);
+            return false;
+        }
 
         if (spec.cpus <= 48u) {
             eb_ctrl.init();
         }
+
+        dma_permit.release();
 
         g_active_vms.fetch_add(1u, std::memory_order_acq_rel);
         {
@@ -949,7 +1009,9 @@ struct VmInstance {
                 break;
             }
 
-            bool multi_vm = (g_active_vms.load(std::memory_order_relaxed) > 1u);
+            uint32_t n_active_vms = g_active_vms.load(std::memory_order_relaxed);
+            bool multi_vm = (n_active_vms > 1u);
+            bool pack_vpcta = (n_active_vms >= 4u);
 
             if (slice_idx > 0 && (prev_counted_harts || (slice_idx & 7u) == 0 || last_active_run == 0)) {
                 uint32_t rcnt = __atomic_load_n(&h_bridge->active_harts, __ATOMIC_ACQUIRE);
@@ -1015,13 +1077,13 @@ struct VmInstance {
                         launch_arch_d_fallback(d_vm, spec.cpus, 4096u, true, exec_stream, true);
                     }
                 } else if (jit.is_megakernel_active()) {
-                    uint32_t mega_steps = multi_vm ? 250000u : 2000000u;
-                    jit.launch(spec.cpus, mega_steps, false, exec_stream);
+                    uint32_t mega_steps = multi_vm ? 500000u : 2000000u;
+                    jit.launch(spec.cpus, mega_steps, false, exec_stream, pack_vpcta);
                     ran_megakernel = true;
                 } else {
-                    uint32_t jit_steps = multi_vm ? 50000u : 100000u;
+                    uint32_t jit_steps = multi_vm ? 100000u : 100000u;
                     for (int w = 0; w < 2; ++w) {
-                        jit.launch(spec.cpus, jit_steps, false, exec_stream);
+                        jit.launch(spec.cpus, jit_steps, false, exec_stream, pack_vpcta);
                         launch_arch_d_fallback(d_vm, spec.cpus, 4096u, false, exec_stream, true);
                     }
                 }
@@ -1052,12 +1114,33 @@ struct VmInstance {
         cudaSetDevice(0);
         auto ts0 = std::chrono::steady_clock::now();
 
+        // Lock hierarchy: g_dma_sem -> lifecycle_mtx(shared) -> snap_mtx -> pause_mtx
+        DmaPermit dma_permit(g_dma_sem);
+        std::shared_lock<std::shared_mutex> lclk(lifecycle_mtx);
+        if (stopping.load(std::memory_order_acquire) || cleaned_up.load(std::memory_order_acquire)) {
+            err_out = "VM is stopping";
+            return false;
+        }
+        std::lock_guard<std::mutex> slk(snap_mtx);
+        if (stopping.load(std::memory_order_acquire) || cleaned_up.load(std::memory_order_acquire)) {
+            err_out = "VM is stopping";
+            return false;
+        }
+
         // 1. Pause exec_thread cleanly between slices
         {
             std::unique_lock<std::mutex> lk(pause_mtx);
             pause_req = true;
             __atomic_store_n(&h_bridge->force_exit, 1u, __ATOMIC_RELEASE);
-            pause_cv.wait(lk, [&]() { return is_paused || stop_requested.load(); });
+            pause_cv.wait(lk, [&]() {
+                return is_paused || stop_requested.load(std::memory_order_acquire);
+            });
+            if (stopping.load(std::memory_order_acquire) || stop_requested.load(std::memory_order_acquire)) {
+                pause_req = false;
+                pause_cv.notify_all();
+                err_out = "VM is stopping";
+                return false;
+            }
         }
 
         auto resume_vm = [&]() {
@@ -1080,6 +1163,7 @@ struct VmInstance {
         uint64_t* d_gt = nullptr;
         uint64_t  h_gt = 0;
         if (cudaMalloc(&d_gt, 8) != cudaSuccess) {
+            cudaGetLastError();
             resume_vm();
             err_out = "cudaMalloc(d_gt) failed";
             return false;
@@ -1129,9 +1213,10 @@ struct VmInstance {
         hdr.uart_mcr = h_bridge->uart_mcr;
         hdr.uart_scr = h_bridge->uart_scr;
 
-        // 4. Write snapshot atomically via .tmp -> rename
+        // 4. Write snapshot atomically via unique .tmp -> rename
         cow_ensure_parent_dirs(snap_path);
-        std::string tmp_path = snap_path + ".tmp." + std::to_string(::getpid());
+        uint64_t tmp_seq = g_snap_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+        std::string tmp_path = snap_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(tmp_seq);
         int fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             resume_vm();
@@ -1248,7 +1333,8 @@ struct VmInstance {
         if (cleaned_up.exchange(true, std::memory_order_acq_rel)) return;
         cudaSetDevice(0);
 
-        bool was_running = exec_thread.joinable();
+        // Phase 1: signal stop so any in-flight save_snapshot / exec_thread wakes up immediately
+        stopping.store(true, std::memory_order_release);
         stop_requested.store(true, std::memory_order_release);
         if (h_bridge) __atomic_store_n(&h_bridge->force_exit, 1u, __ATOMIC_RELEASE);
         {
@@ -1256,6 +1342,12 @@ struct VmInstance {
             pause_req = false;
             pause_cv.notify_all();
         }
+
+        // Phase 2: drain ALL in-flight per-VM HTTP ops (snapshot, flush-cow, frame.png, uart, metrics)
+        // and prevent any new HTTP op or WS handler from entering!
+        std::unique_lock<std::shared_mutex> lclk(lifecycle_mtx);
+
+        bool was_running = exec_thread.joinable();
         if (exec_thread.joinable()) exec_thread.join();
 
         io_stop.store(true, std::memory_order_release);
@@ -1271,9 +1363,9 @@ struct VmInstance {
         jit.shutdown();
         display.shutdown();
 
-        // Wait briefly for any active WS handler threads to exit after display.shutdown() closed their fds
-        for (int i = 0; i < 400 && active_ws_handlers.load(std::memory_order_acquire) > 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Wait until every active WS handler exits (display.shutdown() already shut down all WS sockets)
+        while (active_ws_handlers.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         if (has_cow_blk && flush_cow_on_stop && virtio.io_stream) {
@@ -1297,6 +1389,7 @@ struct VmInstance {
         if (d_fb)          { cudaFree(d_fb);          d_fb          = nullptr; }
         if (d_ram)         { cudaFree(d_ram);         d_ram         = nullptr; }
         if (h_bridge)      { cudaFreeHost(h_bridge);  h_bridge      = nullptr; d_bridge = nullptr; }
+        cudaGetLastError();
     }
 
     ~VmInstance() { cleanup(false); }
@@ -1321,6 +1414,8 @@ public:
 
     std::mutex vms_mtx;
     std::unordered_map<std::string, std::shared_ptr<VmInstance>> vms;
+    std::unordered_set<std::string> starting_vms;
+    std::unordered_set<std::string> stopping_vms;
 
     int listen_fd = -1;
 
@@ -1328,7 +1423,11 @@ public:
         const uint8_t* p = (const uint8_t*)buf;
         while (len > 0) {
             ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             p += n; len -= (size_t)n;
         }
         return true;
@@ -1383,6 +1482,18 @@ public:
     }
 
     bool init() {
+        // Raise soft FD limit up to 65536 for high-density multi-VM + WebSocket + CoW scaling
+        struct rlimit rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t target = (rl.rlim_max == RLIM_INFINITY)
+                            ? (rlim_t)65536
+                            : std::min<rlim_t>(rl.rlim_max, (rlim_t)65536);
+            if (rl.rlim_cur < target) {
+                rl.rlim_cur = target;
+                ::setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
+
         cuInit(0);
         if (cudaSetDevice(0) != cudaSuccess || cudaGetDeviceProperties(&gpu_prop, 0) != cudaSuccess) {
             fprintf(stderr, "[gpuvmd] ERROR: Failed to initialize CUDA device 0\n");
@@ -1411,7 +1522,7 @@ public:
         } else if (::inet_pton(AF_INET, listen_host.c_str(), &addr.sin_addr) != 1) {
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         }
-        if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0 || ::listen(listen_fd, 64) < 0) {
+        if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0 || ::listen(listen_fd, 512) < 0) {
             fprintf(stderr, "[gpuvmd] ERROR: Failed to bind %s:%d\n", listen_host.c_str(), listen_port);
             ::close(listen_fd);
             listen_fd = -1;
@@ -1434,16 +1545,17 @@ public:
 
     void run() {
         while (!g_daemon_stop.load(std::memory_order_acquire)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(listen_fd, &rfds);
-            timeval tv{0, 200000};
-            int r = ::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv);
-            if (r <= 0) continue;
+            struct pollfd pfd{};
+            pfd.fd     = listen_fd;
+            pfd.events = POLLIN;
+            int r = ::poll(&pfd, 1, 200);
+            if (r <= 0 || !(pfd.revents & POLLIN)) continue;
             int cfd = ::accept(listen_fd, nullptr, nullptr);
             if (cfd < 0) continue;
             int one = 1;
             ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            timeval stv{5, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
             std::thread([this, cfd]() { handle_client(cfd); }).detach();
         }
     }
@@ -1456,7 +1568,12 @@ public:
             for (auto& kv : vms) to_stop.push_back(kv.second);
             vms.clear();
         }
-        for (auto& vm : to_stop) vm->cleanup(true);
+        std::vector<std::thread> stoppers;
+        stoppers.reserve(to_stop.size());
+        for (auto& vm : to_stop) {
+            stoppers.emplace_back([vm]() { vm->cleanup(true); });
+        }
+        for (auto& th : stoppers) th.join();
         {
             std::lock_guard<std::mutex> lk(golden_mtx);
             golden_images.clear();
@@ -1470,6 +1587,7 @@ public:
     }
 
     void handle_client(int cfd) {
+        FdGuard cfd_guard(cfd);
         cudaSetDevice(0);
         // Read HTTP headers + full Content-Length body
         std::string raw;
@@ -1481,10 +1599,11 @@ public:
         size_t hdr_end = std::string::npos;
         while ((hdr_end = raw.find("\r\n\r\n")) == std::string::npos && raw.size() < 65536) {
             ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) { ::close(cfd); return; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
             raw.append(buf, (size_t)n);
         }
-        if (hdr_end == std::string::npos) { ::close(cfd); return; }
+        if (hdr_end == std::string::npos) return;
 
         std::string hdrs = raw.substr(0, hdr_end + 2);
         std::string body = raw.substr(hdr_end + 4);
@@ -1492,12 +1611,12 @@ public:
         size_t content_len = cl_str.empty() ? 0u : (size_t)std::strtoull(cl_str.c_str(), nullptr, 10);
         if (content_len > 16u * 1024u * 1024u) {
             send_error(cfd, 413, "Payload Too Large", "Body too large");
-            ::close(cfd);
             return;
         }
         while (body.size() < content_len) {
             ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) { ::close(cfd); return; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
             body.append(buf, (size_t)n);
         }
         if (body.size() > content_len) body.resize(content_len);
@@ -1509,7 +1628,7 @@ public:
         // Parse request line
         size_t sp1 = hdrs.find(' ');
         size_t sp2 = (sp1 != std::string::npos) ? hdrs.find(' ', sp1 + 1) : std::string::npos;
-        if (sp1 == std::string::npos || sp2 == std::string::npos) { ::close(cfd); return; }
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return;
         std::string method = hdrs.substr(0, sp1);
         std::string target = hdrs.substr(sp1 + 1, sp2 - sp1 - 1);
 
@@ -1530,7 +1649,6 @@ public:
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Connection: close\r\n\r\n";
             send_all(cfd, cors, std::strlen(cors));
-            ::close(cfd);
             return;
         }
 
@@ -1563,7 +1681,6 @@ public:
             }
             ss << "],\"uptime_sec\":" << uptime << "}";
             send_json(cfd, 200, "OK", ss.str());
-            ::close(cfd);
             return;
         }
 
@@ -1585,7 +1702,6 @@ public:
             }
             ss << "]}";
             send_json(cfd, 200, "OK", ss.str());
-            ::close(cfd);
             return;
         }
 
@@ -1594,14 +1710,12 @@ public:
             JsonObj j;
             if (!parse_json_object(body, j)) {
                 send_error(cfd, 400, "Bad Request", "Invalid JSON");
-                ::close(cfd);
                 return;
             }
             std::string img_id = j.get_str("image_id");
             std::string img_path = j.get_str("path");
             if (img_id.empty() || img_path.empty()) {
                 send_error(cfd, 400, "Bad Request", "image_id and path are required");
-                ::close(cfd);
                 return;
             }
             {
@@ -1615,7 +1729,6 @@ public:
                        << ",\"load_ms\":" << it->second->load_ms
                        << ",\"already_loaded\":true}";
                     send_json(cfd, 200, "OK", ss.str());
-                    ::close(cfd);
                     return;
                 }
             }
@@ -1623,7 +1736,6 @@ public:
             std::string err;
             if (!gi->load(img_id, img_path, &err)) {
                 send_error(cfd, 500, "Internal Server Error", err);
-                ::close(cfd);
                 return;
             }
             {
@@ -1642,7 +1754,6 @@ public:
                << ",\"load_ms\":" << gi->load_ms
                << ",\"already_loaded\":false}";
             send_json(cfd, 200, "OK", ss.str());
-            ::close(cfd);
             return;
         }
 
@@ -1655,13 +1766,16 @@ public:
             }
             std::ostringstream ss;
             ss << "{\"ok\":true,\"vms\":[";
+            bool first = true;
             for (size_t i = 0; i < list.size(); ++i) {
-                if (i > 0) ss << ",";
+                std::shared_lock<std::shared_mutex> lclk(list[i]->lifecycle_mtx);
+                if (list[i]->stopping.load(std::memory_order_acquire)) continue;
+                if (!first) ss << ",";
+                first = false;
                 ss << list[i]->metrics_json(false);
             }
             ss << "]}";
             send_json(cfd, 200, "OK", ss.str());
-            ::close(cfd);
             return;
         }
 
@@ -1670,7 +1784,6 @@ public:
             JsonObj j;
             if (!parse_json_object(body, j)) {
                 send_error(cfd, 400, "Bad Request", "Invalid JSON");
-                ::close(cfd);
                 return;
             }
             VmCreateSpec sp;
@@ -1691,21 +1804,33 @@ public:
 
             if (sp.vm_id.empty()) {
                 send_error(cfd, 400, "Bad Request", "vm_id is required");
-                ::close(cfd);
                 return;
             }
             if (sp.cow_path.empty() && !sp.golden_image_id.empty()) {
                 sp.cow_path = data_dir + "/" + sp.vm_id + ".cow";
             }
 
+            // Atomically reserve vm_id in starting_vms to prevent duplicate-vm_id & DELETE/POST races!
             {
                 std::lock_guard<std::mutex> lk(vms_mtx);
-                if (vms.count(sp.vm_id)) {
-                    send_error(cfd, 409, "Conflict", "VM already exists: " + sp.vm_id);
-                    ::close(cfd);
+                if (vms.count(sp.vm_id) || starting_vms.count(sp.vm_id) || stopping_vms.count(sp.vm_id)) {
+                    send_error(cfd, 409, "Conflict", "VM already exists or is transitioning: " + sp.vm_id);
                     return;
                 }
+                starting_vms.insert(sp.vm_id);
             }
+            struct StartGuard {
+                std::mutex&                      mtx;
+                std::unordered_set<std::string>& set;
+                std::string                      id;
+                bool                             active = true;
+                ~StartGuard() {
+                    if (active) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        set.erase(id);
+                    }
+                }
+            } start_guard{vms_mtx, starting_vms, sp.vm_id, true};
 
             std::shared_ptr<const GoldenImage> gi;
             if (!sp.golden_image_id.empty()) {
@@ -1713,7 +1838,6 @@ public:
                 auto it = golden_images.find(sp.golden_image_id);
                 if (it == golden_images.end()) {
                     send_error(cfd, 404, "Not Found", "Golden image not loaded: " + sp.golden_image_id);
-                    ::close(cfd);
                     return;
                 }
                 gi = it->second;
@@ -1727,16 +1851,21 @@ public:
             std::string err;
             if (!vm->start(gi, err)) {
                 send_error(cfd, 500, "Internal Server Error", err);
-                ::close(cfd);
                 return;
             }
 
             {
                 std::lock_guard<std::mutex> lk(vms_mtx);
                 vms[sp.vm_id] = vm;
+                starting_vms.erase(sp.vm_id);
+                start_guard.active = false;
             }
-            send_json(cfd, 201, "Created", vm->metrics_json(true));
-            ::close(cfd);
+            std::string resp_json;
+            {
+                std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                resp_json = vm->metrics_json(true);
+            }
+            send_json(cfd, 201, "Created", resp_json);
             return;
         }
 
@@ -1748,33 +1877,57 @@ public:
             std::string vm_id = (sl == std::string::npos) ? rest : rest.substr(0, sl);
             std::string sub   = (sl == std::string::npos) ? ""   : rest.substr(sl + 1);
 
-            auto vm = find_vm(vm_id);
-            if (!vm) {
-                send_error(cfd, 404, "Not Found", "VM not found: " + vm_id);
-                ::close(cfd);
-                return;
-            }
-
-            // GET /v1/vms/{vm_id}
-            if (method == "GET" && sub.empty()) {
-                send_json(cfd, 200, "OK", vm->metrics_json(true));
-                ::close(cfd);
-                return;
-            }
-
-            // DELETE /v1/vms/{vm_id}[?flush=0|1]
+            // DELETE /v1/vms/{vm_id}[?flush=0|1] — atomically claim & mark stopping_vms
             if (method == "DELETE" && sub.empty()) {
                 bool do_flush = (query_param(query, "flush") != "0");
+                std::shared_ptr<VmInstance> vm;
                 {
                     std::lock_guard<std::mutex> lk(vms_mtx);
-                    vms.erase(vm_id);
+                    auto it = vms.find(vm_id);
+                    if (it == vms.end()) {
+                        send_error(cfd, 404, "Not Found", "VM not found: " + vm_id);
+                        return;
+                    }
+                    vm = it->second;
+                    vms.erase(it);
+                    stopping_vms.insert(vm_id);
                 }
+                struct StopGuard {
+                    std::mutex&                      mtx;
+                    std::unordered_set<std::string>& set;
+                    std::string                      id;
+                    ~StopGuard() {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        set.erase(id);
+                    }
+                } stop_guard{vms_mtx, stopping_vms, vm_id};
+
                 vm->cleanup(do_flush);
                 std::ostringstream ss;
                 ss << "{\"ok\":true,\"vm_id\":\"" << json_esc(vm_id)
                    << "\",\"flushed\":" << (do_flush ? "true" : "false") << "}";
                 send_json(cfd, 200, "OK", ss.str());
-                ::close(cfd);
+                return;
+            }
+
+            auto vm = find_vm(vm_id);
+            if (!vm) {
+                send_error(cfd, 404, "Not Found", "VM not found: " + vm_id);
+                return;
+            }
+
+            // GET /v1/vms/{vm_id}
+            if (method == "GET" && sub.empty()) {
+                std::string mjson;
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    mjson = vm->metrics_json(true);
+                }
+                send_json(cfd, 200, "OK", mjson);
                 return;
             }
 
@@ -1782,8 +1935,16 @@ public:
             if (method == "POST" && sub == "flush-cow") {
                 uint32_t flushed = 0, alloc_c = 0;
                 uint64_t sgen = 0;
-                if (vm->has_cow_blk) {
-                    vm->virtio.flush_cow(0, true, &flushed, &sgen, &alloc_c);
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    std::lock_guard<std::mutex> slk(vm->snap_mtx);
+                    if (vm->has_cow_blk) {
+                        vm->virtio.flush_cow(0, true, &flushed, &sgen, &alloc_c);
+                    }
                 }
                 std::ostringstream ss;
                 ss << "{\"ok\":true,\"vm_id\":\"" << json_esc(vm_id)
@@ -1791,7 +1952,6 @@ public:
                    << ",\"flushed_chunks\":" << flushed
                    << ",\"allocated_chunks\":" << alloc_c << "}";
                 send_json(cfd, 200, "OK", ss.str());
-                ::close(cfd);
                 return;
             }
 
@@ -1800,21 +1960,22 @@ public:
                 JsonObj j;
                 if (!parse_json_object(body, j)) {
                     send_error(cfd, 400, "Bad Request", "Invalid JSON");
-                    ::close(cfd);
                     return;
                 }
                 std::string spath = j.get_str("snapshot_path", j.get_str("path"));
                 if (spath.empty()) {
                     send_error(cfd, 400, "Bad Request", "snapshot_path is required");
-                    ::close(cfd);
                     return;
                 }
                 uint64_t sgen = 0;
                 double ms = 0.0;
                 std::string err;
                 if (!vm->save_snapshot(spath, sgen, ms, err)) {
-                    send_error(cfd, 500, "Internal Server Error", err);
-                    ::close(cfd);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", err);
+                    } else {
+                        send_error(cfd, 500, "Internal Server Error", err);
+                    }
                     return;
                 }
                 std::ostringstream ss;
@@ -1823,7 +1984,6 @@ public:
                    << "\",\"cow_sync_gen\":" << sgen
                    << ",\"elapsed_ms\":" << ms << "}";
                 send_json(cfd, 200, "OK", ss.str());
-                ::close(cfd);
                 return;
             }
 
@@ -1832,27 +1992,39 @@ public:
                 JsonObj j;
                 if (!parse_json_object(body, j)) {
                     send_error(cfd, 400, "Bad Request", "Invalid JSON");
-                    ::close(cfd);
                     return;
                 }
                 std::string inp = j.get_str("input");
-                vm->push_uart_rx(reinterpret_cast<const uint8_t*>(inp.data()), inp.size());
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    vm->push_uart_rx(reinterpret_cast<const uint8_t*>(inp.data()), inp.size());
+                }
                 std::ostringstream ss;
                 ss << "{\"ok\":true,\"vm_id\":\"" << json_esc(vm_id)
                    << "\",\"bytes\":" << inp.size() << "}";
                 send_json(cfd, 200, "OK", ss.str());
-                ::close(cfd);
                 return;
             }
 
             // GET /v1/vms/{vm_id}/uart
             if (method == "GET" && sub == "uart") {
-                std::string con = vm->get_console();
+                std::string con;
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    con = vm->get_console();
+                }
                 std::ostringstream ss;
                 ss << "{\"ok\":true,\"vm_id\":\"" << json_esc(vm_id)
                    << "\",\"console\":\"" << json_esc(con) << "\"}";
                 send_json(cfd, 200, "OK", ss.str());
-                ::close(cfd);
                 return;
             }
 
@@ -1866,12 +2038,10 @@ public:
             if (method == "GET" && sub == "terminal") {
                 if (!check_stream_token()) {
                     send_error(cfd, 401, "Unauthorized", "Invalid or missing ?token=");
-                    ::close(cfd);
                     return;
                 }
                 send_response(cfd, 200, "OK", "text/html; charset=utf-8",
                               kWebTerminalHtml, std::strlen(kWebTerminalHtml));
-                ::close(cfd);
                 return;
             }
 
@@ -1879,12 +2049,10 @@ public:
             if (method == "GET" && sub == "desktop") {
                 if (!check_stream_token()) {
                     send_error(cfd, 401, "Unauthorized", "Invalid or missing ?token=");
-                    ::close(cfd);
                     return;
                 }
                 send_response(cfd, 200, "OK", "text/html; charset=utf-8",
                               kWebDesktopHtml, std::strlen(kWebDesktopHtml));
-                ::close(cfd);
                 return;
             }
 
@@ -1892,18 +2060,23 @@ public:
             if (method == "GET" && sub == "frame.png") {
                 if (!check_stream_token()) {
                     send_error(cfd, 401, "Unauthorized", "Invalid or missing ?token=");
-                    ::close(cfd);
                     return;
                 }
-                if (!vm->enable_fb || !vm->d_fb) {
-                    send_error(cfd, 400, "Bad Request", "VM has no framebuffer (server mode)");
-                    ::close(cfd);
-                    return;
+                std::vector<uint8_t> png;
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    if (!vm->enable_fb || !vm->d_fb) {
+                        send_error(cfd, 400, "Bad Request", "VM has no framebuffer (server mode)");
+                        return;
+                    }
+                    vm->display.sync_from_vram(true);
+                    png = vm->display.encode_png_mem();
                 }
-                vm->display.sync_from_vram(true);
-                auto png = vm->display.encode_png_mem();
                 send_response(cfd, 200, "OK", "image/png", png.data(), png.size());
-                ::close(cfd);
                 return;
             }
 
@@ -1911,7 +2084,6 @@ public:
             if (method == "GET" && sub == "ws") {
                 if (!check_stream_token()) {
                     send_error(cfd, 401, "Unauthorized", "Invalid or missing ?token=");
-                    ::close(cfd);
                     return;
                 }
                 std::string upgrade = extract_header(hdrs, "upgrade");
@@ -1919,19 +2091,23 @@ public:
                 std::string ws_key = extract_header(hdrs, "sec-websocket-key");
                 if (upgrade != "websocket" || ws_key.empty()) {
                     send_error(cfd, 400, "Bad Request", "Expected WebSocket upgrade");
-                    ::close(cfd);
                     return;
                 }
-                vm->active_ws_handlers.fetch_add(1, std::memory_order_acq_rel);
+                {
+                    std::shared_lock<std::shared_mutex> lclk(vm->lifecycle_mtx);
+                    if (vm->stopping.load(std::memory_order_acquire)) {
+                        send_error(cfd, 404, "Not Found", "VM is stopping: " + vm_id);
+                        return;
+                    }
+                    vm->active_ws_handlers.fetch_add(1, std::memory_order_acq_rel);
+                }
                 vm->display.handle_external_ws(cfd, ws_key);
                 vm->active_ws_handlers.fetch_sub(1, std::memory_order_acq_rel);
-                ::close(cfd);
                 return;
             }
         }
 
         send_error(cfd, 404, "Not Found", "Unknown endpoint: " + path);
-        ::close(cfd);
     }
 };
 
@@ -1945,6 +2121,8 @@ static void daemon_sig_handler(int) {
 }
 
 int main(int argc, char** argv) {
+    // Allow up to 32 independent CUDA hardware work queues for high-density multi-VM concurrency
+    ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     GpuVmDaemon daemon;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cctype>
 #include <algorithm>
+#include <cerrno>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -162,7 +163,7 @@ public:
     enum class StreamMode { WEBCODECS, MSE, PNG, TERMINAL };
 
     struct WsClient {
-        int                      fd = -1;
+        std::atomic<int>         fd{-1};
         std::mutex               send_mtx;
         std::atomic<bool>        alive{true};
         std::atomic<int>         mode{(int)StreamMode::WEBCODECS};
@@ -325,14 +326,15 @@ public:
     }
 
     void shutdown() {
-        stop_flag.store(true);
+        stop_flag.store(true, std::memory_order_release);
         if (http_fd >= 0) { ::shutdown(http_fd, SHUT_RDWR); ::close(http_fd); http_fd = -1; }
         if (vnc_fd  >= 0) { ::shutdown(vnc_fd,  SHUT_RDWR); ::close(vnc_fd);  vnc_fd  = -1; }
         {
             std::lock_guard<std::mutex> lk(clients_mtx);
             for (auto& c : clients) {
-                c->alive.store(false);
-                if (c->fd >= 0) ::shutdown(c->fd, SHUT_RDWR);
+                c->alive.store(false, std::memory_order_release);
+                int cfd = c->fd.load(std::memory_order_acquire);
+                if (cfd >= 0) ::shutdown(cfd, SHUT_RDWR);
             }
         }
         if (http_thread.joinable())  http_thread.join();
@@ -343,10 +345,11 @@ public:
 
     // Pull latest VRAM framebuffer to host RAM (for PNG snapshots / VNC / PNG fallback)
     bool sync_from_vram(bool force = false) {
-        if (!d_fb || !bridge) return false;
+        if (!d_fb || !bridge || !fb_stream || stop_flag.load(std::memory_order_acquire)) return false;
         uint32_t dirty = __atomic_exchange_n((uint32_t*)&bridge->fb_dirty, 0u, __ATOMIC_SEQ_CST);
         if (!dirty && !force) return false;
         std::lock_guard<std::mutex> lk(fb_mtx);
+        if (!fb_stream || stop_flag.load(std::memory_order_acquire)) return false;
         cudaMemcpyAsync(host_fb.data(), d_fb, (size_t)width * height * 4,
                         cudaMemcpyDeviceToHost, fb_stream);
         cudaStreamSynchronize(fb_stream);
@@ -418,7 +421,7 @@ private:
                 addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             }
         }
-        if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0 || ::listen(fd, 16) < 0) {
+        if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0 || ::listen(fd, 128) < 0) {
             ::close(fd);
             return -1;
         }
@@ -429,7 +432,11 @@ private:
         const uint8_t* p = (const uint8_t*)buf;
         while (len > 0) {
             ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             p += n; len -= (size_t)n;
         }
         return true;
@@ -439,7 +446,11 @@ private:
         uint8_t* p = (uint8_t*)buf;
         while (len > 0) {
             ssize_t n = ::recv(fd, p, len, 0);
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             p += n; len -= (size_t)n;
         }
         return true;
@@ -448,7 +459,7 @@ private:
     // Send a single RFC 6455 WebSocket frame (opcode 0x01=text, 0x02=binary, 0x0A=pong)
     static bool ws_send_frame(const std::shared_ptr<WsClient>& c, uint8_t opcode,
                               const void* payload, size_t len) {
-        if (!c || !c->alive.load() || c->fd < 0) return false;
+        if (!c || !c->alive.load(std::memory_order_acquire)) return false;
         uint8_t hdr[10];
         size_t hlen = 0;
         hdr[0] = (uint8_t)(0x80u | (opcode & 0x0Fu));
@@ -467,9 +478,10 @@ private:
             hlen = 10;
         }
         std::lock_guard<std::mutex> lk(c->send_mtx);
-        if (!c->alive.load()) return false;
-        if (!send_all(c->fd, hdr, hlen) || (len > 0 && !send_all(c->fd, payload, len))) {
-            c->alive.store(false);
+        int cfd = c->fd.load(std::memory_order_acquire);
+        if (!c->alive.load(std::memory_order_acquire) || cfd < 0) return false;
+        if (!send_all(cfd, hdr, hlen) || (len > 0 && !send_all(cfd, payload, len))) {
+            c->alive.store(false, std::memory_order_release);
             return false;
         }
         return true;
@@ -816,6 +828,7 @@ private:
     }
 
     void handle_ws_client(int fd, const std::string& ws_key) {
+        if (stop_flag.load(std::memory_order_acquire)) return;
         std::string accept = ws_crypto::ws_accept_key(ws_key);
         std::string resp =
             "HTTP/1.1 101 Switching Protocols\r\n"
@@ -825,13 +838,14 @@ private:
         if (!send_all(fd, resp.data(), resp.size())) return;
 
         auto cli = std::make_shared<WsClient>();
-        cli->fd = fd;
+        cli->fd.store(fd, std::memory_order_release);
         // Default to TERMINAL mode when headless or in lazy NVENC mode until client selects video mode
         if (!d_fb || lazy_nvenc) {
             cli->mode.store((int)StreamMode::TERMINAL);
         }
         {
             std::lock_guard<std::mutex> lk(clients_mtx);
+            if (stop_flag.load(std::memory_order_acquire)) return;
             clients.push_back(cli);
         }
 
@@ -897,8 +911,13 @@ private:
             }
         }
 
-        // Cleanup: release any held keyboard keys so nothing ever gets stuck!
-        cli->alive.store(false);
+        // Cleanup: detach fd under send_mtx BEFORE returning (so ws_send_frame never writes to a closed/reused fd!)
+        {
+            std::lock_guard<std::mutex> lk(cli->send_mtx);
+            cli->alive.store(false, std::memory_order_release);
+            cli->fd.store(-1, std::memory_order_release);
+        }
+        // Release any held keyboard keys so nothing ever gets stuck!
         {
             std::lock_guard<std::mutex> lk(cli->keys_mtx);
             if (virtio) {

@@ -233,12 +233,22 @@ public:
         }
         cudaMemcpy(&d_prof_counts, &d_vm->prof_counts, sizeof(uint32_t*), cudaMemcpyDeviceToHost);
 
-        cudaMalloc(&d_smem_ht, apex::SMEM_HT_SIZE * sizeof(uint64_t));
+        if (cudaMalloc(&d_smem_ht, apex::SMEM_HT_SIZE * sizeof(uint64_t)) != cudaSuccess) {
+            d_smem_ht = nullptr;
+            cudaGetLastError();
+            return false;
+        }
         cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
 
         size_t num_pages = (size_t)(ram_size >> 12);
         sub_bmap_words = (num_pages + 1) / 2;
-        cudaMalloc(&d_sub_bmap, sub_bmap_words * sizeof(uint32_t));
+        if (cudaMalloc(&d_sub_bmap, sub_bmap_words * sizeof(uint32_t)) != cudaSuccess) {
+            d_sub_bmap = nullptr;
+            cudaFree(d_smem_ht);
+            d_smem_ht = nullptr;
+            cudaGetLastError();
+            return false;
+        }
         cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
         cudaMemcpy(&d_vm->jit_sub_bitmap, &d_sub_bmap, sizeof(uint32_t*), cudaMemcpyHostToDevice);
 
@@ -256,6 +266,7 @@ public:
             if (d_jit_tlb) { cudaFree(d_jit_tlb); d_jit_tlb = nullptr; }
             if (d_jit_tlb_epoch) { cudaFree(d_jit_tlb_epoch); d_jit_tlb_epoch = nullptr; }
             jit_tlb_entries = 0;
+            cudaGetLastError();
         }
 
         cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
@@ -314,7 +325,9 @@ public:
         // 1) Detect & handle SMC epoch invalidation FIRST (before considering pending_mod!)
         if (active_blocks > 0 && cur_jit_epoch != last_pub_epoch) {
             std::vector<uint32_t> cur_bmap(bmap_words, 0u);
-            cudaMemcpy(cur_bmap.data(), d_jit_bmap, bmap_words * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpyAsync(cur_bmap.data(), d_jit_bmap, bmap_words * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, exec_stream);
+            cudaStreamSynchronize(exec_stream);
 
             std::unordered_set<uint64_t> evicted_pfns;
             for (uint64_t pfn : active_pages) {
@@ -379,16 +392,17 @@ public:
                         active_smem_ht.clear();
                         active_pages.clear();
                         active_subpages.clear();
-                        cudaMemset(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size);
-                        cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
-                        cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
+                        cudaMemsetAsync(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size, exec_stream);
+                        cudaMemsetAsync(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t), exec_stream);
+                        cudaMemsetAsync(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t), exec_stream);
                         if (h_jit_bmap) std::memset(h_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                        cudaMemset(d_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
-                        if (d_jit_tlb_epoch) cudaMemset(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL);
+                        cudaMemsetAsync(d_jit_bmap, 0, bmap_words * sizeof(uint32_t), exec_stream);
+                        if (d_prof_counts) cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size, exec_stream);
+                        if (d_jit_tlb_epoch) cudaMemsetAsync(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL, exec_stream);
                         uint32_t zero_u32 = 0u;
-                        cudaMemcpy(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice);
-                        cudaMemcpy(&d_vm->jit_pub_epoch, &zero_u32, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpyAsync(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice, exec_stream);
+                        cudaMemcpyAsync(&d_vm->jit_pub_epoch, &zero_u32, 4, cudaMemcpyHostToDevice, exec_stream);
+                        cudaStreamSynchronize(exec_stream);
                     } else {
                         // Keep active_mod & active_fn 100% LIVE!
                         active_blocks        = rem_blocks;
@@ -399,10 +413,10 @@ public:
                         active_pages         = std::move(new_pages);
                         active_subpages      = std::move(new_subpages);
 
-                        publish_jit_table(published_slots, cur_jit_epoch);
-                        cudaMemcpy(d_smem_ht, active_smem_ht.data(),
-                                   apex::SMEM_HT_SIZE * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                        publish_sub_bmap(active_subpages);
+                        publish_jit_table(published_slots, cur_jit_epoch, exec_stream);
+                        cudaMemcpyAsync(d_smem_ht, active_smem_ht.data(),
+                                        apex::SMEM_HT_SIZE * sizeof(uint64_t), cudaMemcpyHostToDevice, exec_stream);
+                        publish_sub_bmap(active_subpages, exec_stream);
 
                         // Clear ONLY dropped pages from h_jit_bmap & d_jit_bmap (preserve concurrent DMA clears)
                         std::unordered_set<uint64_t> keep_pages(active_pages.begin(), active_pages.end());
@@ -414,12 +428,14 @@ public:
                                 }
                             }
                         }
-                        cudaMemcpy(d_jit_bmap, cur_bmap.data(), bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                        cudaMemcpyAsync(d_jit_bmap, cur_bmap.data(), bmap_words * sizeof(uint32_t),
+                                        cudaMemcpyHostToDevice, exec_stream);
                         // Reset prof_counts so evicted shard's patched functions immediately re-profile at jit_hot_thresh!
-                        if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
+                        if (d_prof_counts) cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size, exec_stream);
                         if (d_jit_tlb_epoch) cudaMemsetAsync(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL, exec_stream);
                         cudaMemcpyAsync(&d_vm->jit_active_blocks, &active_blocks, 4, cudaMemcpyHostToDevice, exec_stream);
-                        cudaMemcpy(&d_vm->jit_pub_epoch, &cur_jit_epoch, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpyAsync(&d_vm->jit_pub_epoch, &cur_jit_epoch, 4, cudaMemcpyHostToDevice, exec_stream);
+                        cudaStreamSynchronize(exec_stream);
                     }
                     req_cv.notify_all();
                     if (std::getenv("GPUVM_JIT_LOG")) {
@@ -440,16 +456,17 @@ public:
                     active_smem_ht.clear();
                     active_pages.clear();
                     active_subpages.clear();
-                    cudaMemset(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size);
-                    cudaMemset(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t));
-                    cudaMemset(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t));
+                    cudaMemsetAsync(d_jit_table, 0, sizeof(JitSlot) * jit_hash_size, exec_stream);
+                    cudaMemsetAsync(d_smem_ht, 0, apex::SMEM_HT_SIZE * sizeof(uint64_t), exec_stream);
+                    cudaMemsetAsync(d_sub_bmap, 0, sub_bmap_words * sizeof(uint32_t), exec_stream);
                     if (h_jit_bmap) std::memset(h_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                    cudaMemset(d_jit_bmap, 0, bmap_words * sizeof(uint32_t));
-                    if (d_prof_counts) cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
-                    if (d_jit_tlb_epoch) cudaMemset(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL);
+                    cudaMemsetAsync(d_jit_bmap, 0, bmap_words * sizeof(uint32_t), exec_stream);
+                    if (d_prof_counts) cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size, exec_stream);
+                    if (d_jit_tlb_epoch) cudaMemsetAsync(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL, exec_stream);
                     uint32_t zero_u32 = 0u;
-                    cudaMemcpy(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice);
-                    cudaMemcpy(&d_vm->jit_pub_epoch, &zero_u32, 4, cudaMemcpyHostToDevice);
+                    cudaMemcpyAsync(&d_vm->jit_active_blocks, &zero_u32, 4, cudaMemcpyHostToDevice, exec_stream);
+                    cudaMemcpyAsync(&d_vm->jit_pub_epoch, &zero_u32, 4, cudaMemcpyHostToDevice, exec_stream);
+                    cudaStreamSynchronize(exec_stream);
                     flat_recompile_req.store(true, std::memory_order_release);
                     req_cv.notify_all();
                     if (std::getenv("GPUVM_JIT_LOG")) {
@@ -459,8 +476,9 @@ public:
                 }
             } else {
                 // Epoch changed without clearing any active JIT page -> refresh slot epochs in-place
-                publish_jit_table(published_slots, cur_jit_epoch);
-                cudaMemcpy(&d_vm->jit_pub_epoch, &cur_jit_epoch, 4, cudaMemcpyHostToDevice);
+                publish_jit_table(published_slots, cur_jit_epoch, exec_stream);
+                cudaMemcpyAsync(&d_vm->jit_pub_epoch, &cur_jit_epoch, 4, cudaMemcpyHostToDevice, exec_stream);
+                cudaStreamSynchronize(exec_stream);
             }
             last_pub_epoch = cur_jit_epoch;
         }
@@ -487,20 +505,25 @@ public:
                 if (valid_to_swap && !pending_subpage_hashes.empty()) {
                     std::unordered_map<uint64_t, std::array<uint8_t, 4096>> verify_pgs;
                     verify_pgs.reserve(pending_pages.size() + 4);
+                    // Queue all unique page readbacks asynchronously on exec_stream, then ONE sync!
+                    for (const auto& sh_kv : pending_subpage_hashes) {
+                        uint64_t pfn = sh_kv.first >> 4;
+                        if (ev_since.count(pfn) || verify_pgs.count(pfn)) continue;
+                        auto& buf = verify_pgs[pfn];
+                        buf.fill(0);
+                        uint64_t pg_off = pfn << 12;
+                        if (pg_off < ram_size) {
+                            size_t n = (size_t)std::min<uint64_t>(4096ULL, ram_size - pg_off);
+                            cudaMemcpyAsync(buf.data(), d_ram + pg_off, n, cudaMemcpyDeviceToHost, exec_stream);
+                        }
+                    }
+                    cudaStreamSynchronize(exec_stream);
                     for (const auto& sh_kv : pending_subpage_hashes) {
                         uint64_t sp = sh_kv.first;
                         uint64_t pfn = sp >> 4;
                         if (ev_since.count(pfn)) continue;
                         auto pit = verify_pgs.find(pfn);
-                        if (pit == verify_pgs.end()) {
-                            std::array<uint8_t, 4096> buf{};
-                            uint64_t pg_off = pfn << 12;
-                            if (pg_off < ram_size) {
-                                size_t n = (size_t)std::min<uint64_t>(4096ULL, ram_size - pg_off);
-                                cudaMemcpy(buf.data(), d_ram + pg_off, n, cudaMemcpyDeviceToHost);
-                            }
-                            pit = verify_pgs.emplace(pfn, buf).first;
-                        }
+                        if (pit == verify_pgs.end()) continue;
                         uint32_t sub_off = (uint32_t)((sp & 15ULL) << 8);
                         if (fnv1a_256b(pit->second.data() + sub_off) != sh_kv.second) {
                             ev_since.insert(pfn);
@@ -668,10 +691,10 @@ public:
                         active_subpages      = std::move(pending_subpages);
                         bool do_reset_prof   = pending_reset_prof;
 
-                        publish_jit_table(published_slots, cur_jit_epoch);
-                        cudaMemcpy(d_smem_ht, active_smem_ht.data(),
-                                   apex::SMEM_HT_SIZE * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                        publish_sub_bmap(active_subpages);
+                        publish_jit_table(published_slots, cur_jit_epoch, exec_stream);
+                        cudaMemcpyAsync(d_smem_ht, active_smem_ht.data(),
+                                        apex::SMEM_HT_SIZE * sizeof(uint64_t), cudaMemcpyHostToDevice, exec_stream);
+                        publish_sub_bmap(active_subpages, exec_stream);
 
                         if (h_jit_bmap) std::memset(h_jit_bmap, 0, bmap_words * sizeof(uint32_t));
                         for (uint64_t pfn : active_pages) {
@@ -680,21 +703,23 @@ public:
                             }
                         }
                         if (h_jit_bmap) {
-                            cudaMemcpy(d_jit_bmap, h_jit_bmap, bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                            cudaMemcpyAsync(d_jit_bmap, h_jit_bmap, bmap_words * sizeof(uint32_t),
+                                            cudaMemcpyHostToDevice, exec_stream);
                         }
                         if (do_reset_prof && d_prof_counts) {
-                            cudaMemset(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size);
+                            cudaMemsetAsync(d_prof_counts, 0, sizeof(uint32_t) * jit_hash_size, exec_stream);
                         }
                         // Invalidate persistent L2 TLB epoch stamps & bump tlb_epoch so newly-added JIT code pages get fresh SMC write checks!
                         if (d_jit_tlb_epoch) {
                             cudaMemsetAsync(d_jit_tlb_epoch, 0, (size_t)num_cpus * 16ULL, exec_stream);
                         }
                         uint32_t cur_tep = 0;
-                        cudaMemcpy(&cur_tep, &d_vm->tlb_epoch, 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpyAsync(&cur_tep, &d_vm->tlb_epoch, 4, cudaMemcpyDeviceToHost, exec_stream);
+                        cudaStreamSynchronize(exec_stream);
                         cur_tep++;
-                        cudaMemcpy(&d_vm->tlb_epoch, &cur_tep, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpyAsync(&d_vm->tlb_epoch, &cur_tep, 4, cudaMemcpyHostToDevice, exec_stream);
                         last_pub_epoch = cur_jit_epoch;
-                        cudaMemcpy(&d_vm->jit_pub_epoch, &last_pub_epoch, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpyAsync(&d_vm->jit_pub_epoch, &last_pub_epoch, 4, cudaMemcpyHostToDevice, exec_stream);
                         cudaMemcpyAsync(&d_vm->jit_active_blocks, &active_blocks, sizeof(uint32_t), cudaMemcpyHostToDevice, exec_stream);
                         swapped = true;
                     }
@@ -725,10 +750,12 @@ public:
         return swapped;
     }
 
-    bool launch(uint32_t ncpus, uint32_t max_steps, bool simt_mode, cudaStream_t stream) {
+    bool launch(uint32_t ncpus, uint32_t max_steps, bool simt_mode, cudaStream_t stream, bool pack_vpcta = false) {
         if (!active_fn || active_blocks == 0) return false;
         uint32_t simt_u32 = simt_mode ? 1u : 0u;
-        uint32_t vpcta    = simt_mode ? 32u : ((ncpus <= 64u) ? 1u : 4u);
+        uint32_t vpcta    = simt_mode ? 32u
+                          : ((ncpus <= 64u && !pack_vpcta) ? 1u : std::min<uint32_t>(4u, active_max_vpcta));
+        if (vpcta == 0u) vpcta = 1u;
         uint32_t use_hlp  = simt_mode ? 0u : 1u;
         uint32_t threads  = simt_mode ? 32u : ((vpcta + use_hlp) * 32u);
         uint32_t blocks   = (ncpus + vpcta - 1u) / vpcta;
@@ -811,7 +838,8 @@ private:
         }
     }
 
-    void publish_jit_table(const std::vector<std::pair<uint64_t, uint32_t>>& slots, uint32_t cur_jit_epoch) {
+    void publish_jit_table(const std::vector<std::pair<uint64_t, uint32_t>>& slots, uint32_t cur_jit_epoch,
+                           cudaStream_t stream = nullptr) {
         std::vector<JitSlot> h_tbl(jit_hash_size);
         std::memset(h_tbl.data(), 0, sizeof(JitSlot) * jit_hash_size);
         // Slots are ordered descending by seq_id (newest phase first) -> first writer wins!
@@ -821,10 +849,11 @@ private:
                 h_tbl[hidx] = JitSlot{kv.first, kv.second, cur_jit_epoch};
             }
         }
-        cudaMemcpy(d_jit_table, h_tbl.data(), sizeof(JitSlot) * jit_hash_size, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(d_jit_table, h_tbl.data(), sizeof(JitSlot) * jit_hash_size, cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
     }
 
-    void publish_sub_bmap(const std::vector<uint64_t>& subpages) {
+    void publish_sub_bmap(const std::vector<uint64_t>& subpages, cudaStream_t stream = nullptr) {
         std::vector<uint32_t> h_sub(sub_bmap_words, 0u);
         for (uint64_t sp : subpages) {
             uint64_t pfn = sp >> 4;
@@ -833,7 +862,8 @@ private:
             uint32_t shift = (uint32_t)((pfn & 1u) * 16u + sub);
             if (widx < sub_bmap_words) h_sub[widx] |= (1u << shift);
         }
-        cudaMemcpy(d_sub_bmap, h_sub.data(), sub_bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(d_sub_bmap, h_sub.data(), sub_bmap_words * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
     }
 
     static void rebuild_macro_tables_from_meta(
@@ -1597,7 +1627,7 @@ private:
                             uint32_t t2_blks  = (reg.blocks.size() > 200) ? 96u : 24u;
                             uint32_t t2_insns = (reg.blocks.size() > 200) ? 650u : 180u;
                             bool fp32_ok = !reg.has_fp64_arith;
-                            auto mr = apex::compile_apex_macro_sharded(reg, cfg, t2_blks, max_vpcta, fp32_ok, t2_insns, /*defer_link=*/true);
+                            auto mr = apex::compile_apex_macro_sharded(reg, cfg, t2_blks, max_vpcta, fp32_ok, t2_insns, /*defer_link=*/true, &stop_flag);
                             if (mr.ok) {
                                 ok             = true;
                                 used_t2_par    = true;
@@ -1685,7 +1715,7 @@ private:
                 }
             } else {
                 auto mr = apex::compile_append_macro_shards(
-                    reg, cached_shards, next_shard_seq, cfg, MACRO_SHARD_BLOCKS, max_vpcta, nursery_sid, &fifo_evicted, /*defer_link=*/true);
+                    reg, cached_shards, next_shard_seq, cfg, MACRO_SHARD_BLOCKS, max_vpcta, nursery_sid, &fifo_evicted, /*defer_link=*/true, &stop_flag);
                 ok             = mr.ok;
                 dbg_sh         = mr.num_shards;
                 dbg_max_regs   = mr.max_regs;
