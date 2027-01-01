@@ -1037,7 +1037,8 @@ struct VmInstance {
 
             uint32_t n_active_vms = g_active_vms.load(std::memory_order_relaxed);
             bool multi_vm = (n_active_vms > 1u);
-            bool pack_vpcta = (n_active_vms >= 4u);
+            // Keep vpcta=1 for <=64c VMs (avoids mid-run vpcta=1->4 switch with megakernel on sm_89!)
+            bool pack_vpcta = false;
 
             if (slice_idx > 0 && (prev_counted_harts || (slice_idx & 7u) == 0 || last_active_run == 0)) {
                 uint32_t rcnt = __atomic_load_n(&h_bridge->active_harts, __ATOMIC_ACQUIRE);
@@ -2155,8 +2156,8 @@ static void daemon_sig_handler(int) {
 }
 
 int main(int argc, char** argv) {
-    // Allow up to 32 independent CUDA hardware work queues for high-density multi-VM concurrency
-    ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+    // Allow up to 16 independent CUDA hardware work queues for high-density multi-VM concurrency
+    ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "16", 0);
     GpuVmDaemon daemon;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

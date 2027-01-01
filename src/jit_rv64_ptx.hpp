@@ -47,6 +47,11 @@ namespace gpuvm {
 //   8. 256B Subpage Fine SMC + Async GPU VirtIO-Blk DMA-SMC Epoch Coherence
 // ============================================================================
 
+inline std::mutex& global_cu_module_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
 class Rv64PtxJit {
 public:
     static constexpr uint32_t FLAT_BLOCK_LIMIT   = 384;
@@ -299,10 +304,13 @@ public:
                     (unsigned long long)total_full_cache_resets.load());
         }
         if (copy_stream)     { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
-        if (active_mod)      { cuModuleUnload(active_mod); active_mod = nullptr; }
-        if (pending_mod)     { cuModuleUnload(pending_mod); pending_mod = nullptr; }
-        for (auto m : retired_mods) cuModuleUnload(m);
-        retired_mods.clear();
+        {
+            std::lock_guard<std::mutex> mlk(global_cu_module_mutex());
+            if (active_mod)      { cuModuleUnload(active_mod); active_mod = nullptr; }
+            if (pending_mod)     { cuModuleUnload(pending_mod); pending_mod = nullptr; }
+            for (auto m : retired_mods) cuModuleUnload(m);
+            retired_mods.clear();
+        }
         if (d_smem_ht)       { cudaFree(d_smem_ht);       d_smem_ht       = nullptr; }
         if (d_sub_bmap)      { cudaFree(d_sub_bmap);      d_sub_bmap      = nullptr; }
         if (d_jit_tlb)       { cudaFree(d_jit_tlb);       d_jit_tlb       = nullptr; }
@@ -609,6 +617,7 @@ public:
                         uint32_t z0 = 0u;
                         cudaMemcpyAsync(&d_vm->jit_swap_gpu, &z0, 4, cudaMemcpyHostToDevice, exec_stream);
                     }
+                    cudaStreamSynchronize(exec_stream);
                     if (active_blocks == 0 || (was_flat && had_in_flight_smc)) {
                         flat_recompile_req.store(true, std::memory_order_release);
                         req_cv.notify_all();
@@ -622,66 +631,69 @@ public:
                             }
                         }
                     } else {
-                        // Link & load pending_cubin on IDLE GPU (<1ms instead of 1000-3000ms context-lock stall!)
-                        if (pending_cubin.empty() && !pending_link_parts.empty()) {
-                            std::string lerr;
-                            if (!apex::link_deferred_cubin_parts(
-                                    pending_link_parts, pending_link_add_mk, (num_cpus > 1u), sm_major, sm_minor, pending_cubin, lerr)) {
-                                fprintf(stderr, "[ApexJIT] Deferred cuLink error: %s\n", lerr.c_str());
-                                apply_ok = false;
-                            } else if (const char* dump_path = std::getenv("GPUVM_DUMP_CUBIN")) {
-                                if (pending_is_macro && dump_path[0]) {
-                                    if (FILE* df = std::fopen(dump_path, "wb")) {
-                                        std::fwrite(pending_cubin.data(), 1, pending_cubin.size(), df);
-                                        std::fclose(df);
+                        // Link & load pending_cubin serialized across VMs to prevent CUDA 13.x driver loader races
+                        {
+                            std::lock_guard<std::mutex> mlk(global_cu_module_mutex());
+                            if (pending_cubin.empty() && !pending_link_parts.empty()) {
+                                std::string lerr;
+                                if (!apex::link_deferred_cubin_parts(
+                                        pending_link_parts, pending_link_add_mk, (num_cpus > 1u), sm_major, sm_minor, pending_cubin, lerr)) {
+                                    fprintf(stderr, "[ApexJIT] Deferred cuLink error: %s\n", lerr.c_str());
+                                    apply_ok = false;
+                                } else if (const char* dump_path = std::getenv("GPUVM_DUMP_CUBIN")) {
+                                    if (pending_is_macro && dump_path[0]) {
+                                        if (FILE* df = std::fopen(dump_path, "wb")) {
+                                            std::fwrite(pending_cubin.data(), 1, pending_cubin.size(), df);
+                                            std::fclose(df);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        pending_link_parts.clear();
-                        pending_link_add_mk = false;
-                        CUmodule new_mod = pending_mod;
-                        CUfunction new_fn = pending_fn;
-                        pending_mod = nullptr;
-                        pending_fn  = nullptr;
-                        if (!new_mod && !pending_cubin.empty()) {
-                            auto t_ld0 = std::chrono::steady_clock::now();
-                            if (cuModuleLoadData(&new_mod, pending_cubin.data()) != CUDA_SUCCESS || !new_mod) {
-                                new_mod = nullptr;
-                                apply_ok = false;
-                            } else if (cuModuleGetFunction(&new_fn, new_mod, "kernel_apex_jit") != CUDA_SUCCESS || !new_fn) {
-                                cuModuleUnload(new_mod);
-                                new_mod = nullptr; new_fn = nullptr;
-                                apply_ok = false;
+                            pending_link_parts.clear();
+                            pending_link_add_mk = false;
+                            CUmodule new_mod = pending_mod;
+                            CUfunction new_fn = pending_fn;
+                            pending_mod = nullptr;
+                            pending_fn  = nullptr;
+                            if (!new_mod && !pending_cubin.empty()) {
+                                auto t_ld0 = std::chrono::steady_clock::now();
+                                if (cuModuleLoadData(&new_mod, pending_cubin.data()) != CUDA_SUCCESS || !new_mod) {
+                                    new_mod = nullptr;
+                                    apply_ok = false;
+                                } else if (cuModuleGetFunction(&new_fn, new_mod, "kernel_apex_jit") != CUDA_SUCCESS || !new_fn) {
+                                    cuModuleUnload(new_mod);
+                                    new_mod = nullptr; new_fn = nullptr;
+                                    apply_ok = false;
+                                } else {
+                                    cuFuncSetAttribute(new_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536);
+                                    if (pending_has_ptbl && !pending_ptbl.empty()) {
+                                        if (!upload_const_ptbl(new_mod, pending_ptbl)) {
+                                            cuModuleUnload(new_mod);
+                                            new_mod = nullptr; new_fn = nullptr;
+                                            apply_ok = false;
+                                        }
+                                    }
+                                    if (apply_ok && std::getenv("GPUVM_JIT_LOG")) {
+                                        double ld_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t_ld0).count();
+                                        if (ld_ms >= 5.0) {
+                                            fprintf(stderr, "[ApexJIT] Swap cuModuleLoadData(%.2f MiB, %u blks): %.1fms\n",
+                                                    pending_cubin.size() / (1024.0 * 1024.0), pending_blocks, ld_ms);
+                                        }
+                                    }
+                                }
+                            }
+                            pending_cubin.clear();
+                            if (apply_ok && new_mod && new_fn) {
+                                retire_active_mod_locked();
+                                active_mod            = new_mod;
+                                active_fn             = new_fn;
+                                active_is_macro       = pending_is_macro;
+                                active_has_megakernel = pending_has_megakernel;
+                                active_max_vpcta      = pending_max_vpcta;
                             } else {
-                                cuFuncSetAttribute(new_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536);
-                                if (pending_has_ptbl && !pending_ptbl.empty()) {
-                                    if (!upload_const_ptbl(new_mod, pending_ptbl)) {
-                                        cuModuleUnload(new_mod);
-                                        new_mod = nullptr; new_fn = nullptr;
-                                        apply_ok = false;
-                                    }
-                                }
-                                if (apply_ok && std::getenv("GPUVM_JIT_LOG")) {
-                                    double ld_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_ld0).count();
-                                    if (ld_ms >= 5.0) {
-                                        fprintf(stderr, "[ApexJIT] Swap cuModuleLoadData(%.2f MiB, %u blks): %.1fms\n",
-                                                pending_cubin.size() / (1024.0 * 1024.0), pending_blocks, ld_ms);
-                                    }
-                                }
+                                apply_ok = false;
                             }
-                        }
-                        pending_cubin.clear();
-                        if (apply_ok && new_mod && new_fn) {
-                            retire_active_mod();
-                            active_mod            = new_mod;
-                            active_fn             = new_fn;
-                            active_is_macro       = pending_is_macro;
-                            active_has_megakernel = pending_has_megakernel;
-                            active_max_vpcta      = pending_max_vpcta;
-                        } else {
-                            apply_ok = false;
                         }
                     }
 
@@ -745,6 +757,7 @@ public:
                         uint32_t z0 = 0u;
                         cudaMemcpyAsync(&d_vm->jit_swap_gpu, &z0, 4, cudaMemcpyHostToDevice, exec_stream);
                     }
+                    cudaStreamSynchronize(exec_stream);
                 }
             }
             if (!has_pending && worker_smc_gen_acked.load(std::memory_order_acquire) == smc_gen &&
@@ -832,7 +845,7 @@ private:
         if (sid < 512u) mask[sid >> 6] |= (1ULL << (sid & 63u));
     }
 
-    void retire_active_mod() {
+    void retire_active_mod_locked() {
         if (active_mod) {
             retired_mods.push_back(active_mod);
             if (retired_mods.size() > 4) {
@@ -842,6 +855,11 @@ private:
             active_mod = nullptr;
             active_fn  = nullptr;
         }
+    }
+
+    void retire_active_mod() {
+        std::lock_guard<std::mutex> mlk(global_cu_module_mutex());
+        retire_active_mod_locked();
     }
 
     void publish_jit_table(const std::vector<std::pair<uint64_t, uint32_t>>& slots, uint32_t cur_jit_epoch,
