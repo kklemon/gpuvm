@@ -203,7 +203,7 @@ public:
         return h;
     }
 
-    static bool upload_const_ptbl(CUmodule mod, const std::vector<uint64_t>& ptbl) {
+    static bool upload_const_ptbl(CUmodule mod, const std::vector<uint64_t>& ptbl, cudaStream_t stream = nullptr) {
         if (!mod || ptbl.empty()) return true;
         CUdeviceptr d_ptbl = 0;
         size_t ptbl_bytes = 0;
@@ -212,6 +212,12 @@ public:
         }
         size_t copy_bytes = ptbl.size() * sizeof(uint64_t);
         if (copy_bytes > ptbl_bytes) return false;
+        if (stream) {
+            if (cuMemcpyHtoDAsync(d_ptbl, ptbl.data(), copy_bytes, (CUstream)stream) != CUDA_SUCCESS) {
+                return false;
+            }
+            return (cudaStreamSynchronize(stream) == cudaSuccess);
+        }
         return (cuMemcpyHtoD(d_ptbl, ptbl.data(), copy_bytes) == CUDA_SUCCESS);
     }
 
@@ -595,7 +601,10 @@ public:
 
                 if (!valid_to_swap) {
                     bool was_flat = !pending_is_macro;
-                    if (pending_mod) cuModuleUnload(pending_mod);
+                    if (pending_mod) {
+                        std::lock_guard<std::mutex> mlk(global_cu_module_mutex());
+                        cuModuleUnload(pending_mod);
+                    }
                     pending_mod         = nullptr;
                     pending_fn          = nullptr;
                     pending_cubin.clear();
@@ -626,7 +635,8 @@ public:
                     bool apply_ok = true;
                     if (pending_fast_rebind) {
                         if (pending_has_ptbl && !pending_ptbl.empty()) {
-                            if (!upload_const_ptbl(active_mod, pending_ptbl)) {
+                            std::lock_guard<std::mutex> mlk(global_cu_module_mutex());
+                            if (!upload_const_ptbl(active_mod, pending_ptbl, exec_stream)) {
                                 apply_ok = false;
                             }
                         }
@@ -667,7 +677,7 @@ public:
                                 } else {
                                     cuFuncSetAttribute(new_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536);
                                     if (pending_has_ptbl && !pending_ptbl.empty()) {
-                                        if (!upload_const_ptbl(new_mod, pending_ptbl)) {
+                                        if (!upload_const_ptbl(new_mod, pending_ptbl, exec_stream)) {
                                             cuModuleUnload(new_mod);
                                             new_mod = nullptr; new_fn = nullptr;
                                             apply_ok = false;

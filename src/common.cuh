@@ -575,7 +575,7 @@ __device__ __forceinline__ uint64_t vm_get_time(const VmState* vm) {
 
 // Mark a 4KB guest RAM page as containing JIT-compiled code (host sets) or invalidate on write
 __device__ __forceinline__ bool vm_page_has_jit(const VmState* vm, uint64_t ram_off) {
-    if (!vm->jit_page_bitmap) return false;
+    if (!vm->jit_page_bitmap || ram_off >= vm->ram_size) return false;
     uint64_t pfn = ram_off >> 12;
     uint32_t word = vm->jit_page_bitmap[pfn >> 5];
     return (word & (1u << (pfn & 31))) != 0;

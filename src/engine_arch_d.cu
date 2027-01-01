@@ -1864,6 +1864,11 @@ static std::string build_v2_ptx_fallback(int sm_major, int sm_minor) {
        << "L_wtlb_l1hit:\n"
        << "  ld.global.u64 %t4, [%t3 + " << offsetof(CpuTlb, wpa) << "];\n"
        << "L_wtlb_smc:\n"
+       // Framebuffer TLB hits store (fb - ram + fb_off) in wpa (outside [0, ram_size)):
+       // NEVER index jit_page_bitmap with an FB delta!
+       << "  setp.ge.u64 %p0, %t4, %rsz;\n"
+       << "  @%p0 st.global.u32 [%vm + " << offsetof(VmState, fb_dirty_gpu) << "], 1;\n"
+       << "  @%p0 bra L_wtlb_set;\n"
        << "  ld.global.u64 %t5, [%vm + " << offsetof(VmState, jit_page_bitmap) << "];\n"
        << "  setp.eq.u64 %p0, %t5, 0; @%p0 bra L_wtlb_set;\n"
        << "  shr.u64 %t6, %t4, 12; shr.u64 %t7, %t6, 5; shl.b64 %t7, %t7, 2; add.u64 %t7, %t5, %t7;\n"
